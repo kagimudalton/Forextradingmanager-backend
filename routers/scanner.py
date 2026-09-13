@@ -6,8 +6,6 @@ from services import market_analyzer as ma
 
 router = APIRouter(tags=["scanner"])
 
-# Broader universe than the AI Signals watchlist — Market Scanner is meant
-# for browsing, AI Signals (/api/signals) is the curated, persisted list.
 SCANNER_UNIVERSE = [
     "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY", "USDCHF",
     "AUDUSD", "NZDUSD", "USDCAD", "NAS100", "US30", "SPX500", "BTCUSD", "ETHUSD",
@@ -27,9 +25,6 @@ async def scan_market(user=Depends(_auth)):
         change_pct = 0.0
         if len(candles) == 2 and candles[0]["close"]:
             change_pct = round((candles[1]["close"] - candles[0]["close"]) / candles[0]["close"] * 100, 3)
-        results.append({
-            **analysis,
-            "change_pct": change_pct,
-        })
+        results.append({**analysis, "change_pct": change_pct})
     results.sort(key=lambda r: r["confidence"], reverse=True)
     return results

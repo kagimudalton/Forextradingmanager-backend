@@ -1,5 +1,5 @@
 """
-SQLite database setup and schema for the MT5 Trading Intelligence Dashboard.
+SQLite database setup and schema for the QUANTIS trading platform.
 """
 import sqlite3
 from pathlib import Path
@@ -33,6 +33,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
+    email TEXT,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('ADMIN', 'TRADER', 'VIEWER')),
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -73,8 +74,13 @@ CREATE TABLE IF NOT EXISTS trades (
     volume REAL NOT NULL,
     open_price REAL,
     close_price REAL,
+    sl REAL,
+    tp REAL,
     profit REAL,
     status TEXT NOT NULL DEFAULT 'OPEN',
+    strategy TEXT,
+    notes TEXT,
+    emotion TEXT,
     opened_at TEXT NOT NULL DEFAULT (datetime('now')),
     closed_at TEXT
 );
@@ -99,12 +105,54 @@ CREATE TABLE IF NOT EXISTS bot_status (
     running INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Signup requests: created the moment someone fills the signup form, before
+-- payment. Moves pending -> paid (once Flutterwave confirms) -> approved
+-- (once an admin clicks Approve) or rejected. Only 'approved' rows get a
+-- real row in `users`.
+CREATE TABLE IF NOT EXISTS pending_signups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    plan TEXT NOT NULL CHECK(plan IN ('monthly', 'yearly')),
+    tx_ref TEXT UNIQUE NOT NULL,
+    flw_transaction_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'paid', 'approved', 'rejected')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    paid_at TEXT,
+    approved_at TEXT
+);
+
+-- Tracks whether an approved user's subscription is currently active.
+-- Extended by 30/365 days on every verified payment (initial + renewals).
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'expired', 'cancelled')),
+    current_period_end TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
+
+MIGRATIONS = [
+    "ALTER TABLE trades ADD COLUMN sl REAL",
+    "ALTER TABLE trades ADD COLUMN tp REAL",
+    "ALTER TABLE trades ADD COLUMN strategy TEXT",
+    "ALTER TABLE trades ADD COLUMN notes TEXT",
+    "ALTER TABLE trades ADD COLUMN emotion TEXT",
+    "ALTER TABLE users ADD COLUMN email TEXT",
+]
 
 
 def init_db():
     with get_db() as conn:
         conn.executescript(SCHEMA)
+        for stmt in MIGRATIONS:
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
 
 
 def log_action(user_id, action: str, detail: str = ""):

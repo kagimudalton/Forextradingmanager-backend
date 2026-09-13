@@ -1,9 +1,23 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
-pydantic==2.9.2
+pydantic[email]==2.9.2
 python-multipart==0.0.9
-metaapi-cloud-sdk
 
-# Windows-only, optional: enables real MT5 connectivity.
-# Install this ONLY on the Windows box that also runs the MT5 terminal.
+# Optional: enables real-time MT5 data + real order execution via
+# MetaApi.cloud (works on any host, including Render — unlike the native
+# MetaTrader5 package which is Windows-only). Requires METAAPI_TOKEN and
+# METAAPI_ACCOUNT_ID env vars to actually activate; otherwise the app runs
+# in mock mode automatically. Uncomment once you have a MetaApi account:
+# metaapi-cloud-sdk==27.0.0
+
+# Payments (Flutterwave) use Python's built-in urllib — no extra package
+# needed. Just set FLW_SECRET_KEY and related env vars on Render (see
+# services/flutterwave.py for the full list and setup steps).
+
+# Optional: real Economic Calendar via Finnhub instead of mock events.
+# Requires a free FINNHUB_API_KEY env var (finnhub.io, no card). Uses
+# stdlib urllib too — just set the env var, no package needed.
+
+# Windows-only, optional: enables NATIVE MT5 connectivity if this backend
+# is ever run on a Windows host with the MT5 terminal installed locally.
 # MetaTrader5==5.0.4874

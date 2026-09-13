@@ -1,5 +1,4 @@
 import json
-
 from fastapi import APIRouter, Cookie, Depends
 
 from services.security import get_current_user
@@ -20,8 +19,7 @@ async def analyze(user=Depends(_auth)):
     with get_db() as conn:
         for r in results:
             conn.execute(
-                "INSERT INTO signals (symbol, direction, confidence, risk, reason) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO signals (symbol, direction, confidence, risk, reason) VALUES (?, ?, ?, ?, ?)",
                 (r["symbol"], r["direction"], r["confidence"], r["risk"], json.dumps(r["reason"])),
             )
     log_action(user["id"], "ANALYZE_MARKETS", f"{len(results)} symbols analyzed")
@@ -33,8 +31,7 @@ async def analyze(user=Depends(_auth)):
 def signals(limit: int = 20, user=Depends(_auth)):
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT symbol, direction, confidence, risk, reason, created_at "
-            "FROM signals ORDER BY created_at DESC LIMIT ?",
+            "SELECT symbol, direction, confidence, risk, reason, created_at FROM signals ORDER BY created_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
     out = []

@@ -72,16 +72,3 @@ def get_current_user(session_token: str | None = Cookie(default=None)):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Account disabled")
 
     return {"id": row["user_id"], "username": row["username"], "role": row["role"]}
-
-
-def require_role(*allowed_roles):
-    def dependency(user=None):
-        pass
-
-    def checker(user=None, session_token: str | None = Cookie(default=None)):
-        current = get_current_user(session_token)
-        if current["role"] not in allowed_roles:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient permissions")
-        return current
-
-    return checker

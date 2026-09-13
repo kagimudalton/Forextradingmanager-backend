@@ -9,14 +9,14 @@ from services.security import hash_password
 from services.mt5_connector import connector
 import ws_manager
 
-from routers import auth, dashboard, analysis, trading, admin, reports, scanner
+from routers import (
+    auth, dashboard, analysis, trading, admin, reports, scanner,
+    journal, tools, calendar, backtest, signup, webhooks,
+)
 from services import bot_engine
 
-app = FastAPI(title="Private AI MT5 Trading Intelligence Dashboard — API")
+app = FastAPI(title="QUANTIS Trading Platform API")
 
-# This backend is API-only. The frontend is deployed separately on GitHub
-# Pages, so CORS must explicitly allow that origin (and cookies must be
-# sent as "credentials: include" from the frontend, which api.js already does).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -36,34 +36,33 @@ app.include_router(trading.router, prefix="/api")
 app.include_router(admin.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
 app.include_router(scanner.router, prefix="/api")
+app.include_router(journal.router, prefix="/api")
+app.include_router(tools.router, prefix="/api")
+app.include_router(calendar.router, prefix="/api")
+app.include_router(backtest.router, prefix="/api")
+app.include_router(signup.router, prefix="/api")
+app.include_router(webhooks.router, prefix="/api")
 
 
 @app.get("/")
 def health_check():
-    """Simple root route so hitting the bare Render URL doesn't 404 —
-    useful for confirming the service is alive."""
-    return {"status": "ok", "service": "Forex Trading Manager API"}
+    return {"status": "ok", "service": "QUANTIS Trading Platform API"}
 
 
 @app.on_event("startup")
 async def startup():
     init_db()
-    # connector.initialize() is now async — it connects to MetaApi's cloud
-    # terminal (or drops into mock mode if METAAPI_TOKEN/ACCOUNT_ID aren't
-    # set). This can take a few seconds on first boot while MetaApi deploys
-    # the cloud terminal, so don't be surprised if startup takes a bit longer
-    # than before.
     await connector.initialize()
     _seed_admin()
+    asyncio.create_task(_price_ticker())
+    asyncio.create_task(bot_engine.bot_loop())
 
 
 def _seed_admin():
-    """Create a default admin account on first run only (dev convenience)."""
     admin_user = os.getenv("SEED_ADMIN_USER", "admin")
     admin_pass = os.getenv("SEED_ADMIN_PASS", "ChangeMe123!")
     with get_db() as conn:
-        existing = conn.execute("SELECT id FROM users").fetchone()
-        if existing:
+        if conn.execute("SELECT id FROM users").fetchone():
             return
         cur = conn.execute(
             "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'ADMIN')",
@@ -76,21 +75,17 @@ def _seed_admin():
     print(f"[seed] Created default admin '{admin_user}' — change the password after first login.")
 
 
-# ---------------------------------------------------------------------------
-# WebSocket: real-time events (prices, signals, trades, bot status)
-# ---------------------------------------------------------------------------
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket)
     try:
         while True:
-            await websocket.receive_text()  # keep-alive / ignore client pings
+            await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
 
 async def _price_ticker():
-    """Background task pushing lightweight price ticks to connected clients."""
     symbols = ["XAUUSD", "EURUSD", "NAS100"]
     while True:
         await asyncio.sleep(5)
@@ -103,9 +98,3 @@ async def _price_ticker():
                     "event": "price_update",
                     "data": {"symbol": s, "price": candle[-1]["close"]},
                 })
-
-
-@app.on_event("startup")
-async def start_background_tasks():
-    asyncio.create_task(_price_ticker())
-    asyncio.create_task(bot_engine.bot_loop())

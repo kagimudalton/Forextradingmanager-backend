@@ -1,4 +1,6 @@
 from fastapi import APIRouter, Cookie, Depends
+from pydantic import BaseModel
+
 from services.security import get_current_user
 from services.mt5_connector import connector
 from services import risk_manager
@@ -40,9 +42,8 @@ async def risk_status(user=Depends(_auth)):
     max_daily_loss = row["max_daily_loss_percent"] if row else 5.0
     today_loss = sum(p["profit"] for p in positions_list if p["profit"] < 0)
     return risk_manager.risk_status(
-        balance=acct["balance"], equity=acct["equity"],
-        open_trades=len(positions_list), max_trades=max_trades,
-        risk_percent=risk_percent, today_loss=today_loss,
+        balance=acct["balance"], equity=acct["equity"], open_trades=len(positions_list),
+        max_trades=max_trades, risk_percent=risk_percent, today_loss=today_loss,
         max_daily_loss_percent=max_daily_loss,
     )
 
@@ -57,13 +58,6 @@ def get_settings(user=Depends(_auth)):
     if not row:
         return {"risk_percent": 1.0, "max_trades": 5, "max_daily_loss_percent": 5.0}
     return dict(row)
-
-
-class SettingsPayload(dict):
-    pass
-
-
-from pydantic import BaseModel
 
 
 class SettingsUpdate(BaseModel):
@@ -85,3 +79,12 @@ def update_settings(payload: SettingsUpdate, user=Depends(_auth)):
             (user["id"], payload.risk_percent, payload.max_trades, payload.max_daily_loss_percent),
         )
     return {"ok": True}
+
+
+@router.get("/subscription")
+def my_subscription(user=Depends(_auth)):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user["id"],)).fetchone()
+    if not row:
+        return {"plan": None, "status": "none", "current_period_end": None}
+    return dict(row)

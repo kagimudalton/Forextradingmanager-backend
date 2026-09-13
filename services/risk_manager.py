@@ -1,8 +1,6 @@
 """
-risk_manager.py
-
-Position sizing, exposure, and drawdown guardrails. Pure calculation module —
-no side effects — so it's easy to unit test independent of MT5 or the DB.
+risk_manager.py — position sizing, exposure, drawdown guardrails. Pure
+calculation module — no I/O.
 """
 from __future__ import annotations
 
@@ -11,10 +9,6 @@ from typing import Optional
 
 def position_size(balance: float, risk_percent: float, stop_loss_pips: float,
                    pip_value: float = 10.0) -> float:
-    """
-    Standard fixed-fractional position sizing.
-    lots = (balance * risk_percent / 100) / (stop_loss_pips * pip_value)
-    """
     if stop_loss_pips <= 0 or pip_value <= 0:
         return 0.0
     risk_amount = balance * (risk_percent / 100)
@@ -22,20 +16,15 @@ def position_size(balance: float, risk_percent: float, stop_loss_pips: float,
     return round(max(lots, 0.01), 2)
 
 
-def calculate_stop_loss(entry_price: float, direction: str, atr_value: float,
-                         multiplier: float = 1.5) -> float:
+def calculate_stop_loss(entry_price: float, direction: str, atr_value: float, multiplier: float = 1.5) -> float:
     offset = atr_value * multiplier
-    if direction == "BUY":
-        return round(entry_price - offset, 5)
-    return round(entry_price + offset, 5)
+    return round(entry_price - offset, 5) if direction == "BUY" else round(entry_price + offset, 5)
 
 
 def calculate_take_profit(entry_price: float, direction: str, atr_value: float,
                            reward_ratio: float = 2.0, multiplier: float = 1.5) -> float:
     offset = atr_value * multiplier * reward_ratio
-    if direction == "BUY":
-        return round(entry_price + offset, 5)
-    return round(entry_price - offset, 5)
+    return round(entry_price + offset, 5) if direction == "BUY" else round(entry_price - offset, 5)
 
 
 def exposure_level(open_trades: int, max_trades: int) -> str:
@@ -52,8 +41,7 @@ def exposure_level(open_trades: int, max_trades: int) -> str:
 def drawdown_percent(balance: float, equity: float) -> float:
     if balance <= 0:
         return 0.0
-    dd = (balance - equity) / balance * 100
-    return round(max(dd, 0.0), 2)
+    return round(max((balance - equity) / balance * 100, 0.0), 2)
 
 
 def daily_risk_used(today_loss: float, balance: float) -> float:
@@ -78,8 +66,19 @@ def risk_status(balance: float, equity: float, open_trades: int, max_trades: int
         "daily_risk_percent": risk_percent,
         "daily_risk_used_percent": daily_risk_used(today_loss, balance),
         "exposure": exposure_level(open_trades, max_trades),
-        "open_trades": open_trades,
-        "max_trades": max_trades,
+        "open_trades": open_trades, "max_trades": max_trades,
         "drawdown_percent": drawdown_percent(balance, equity),
         "max_daily_loss_percent": max_daily_loss_percent,
+    }
+
+
+def calculate_position(balance: float, risk_percent: float, entry_price: float,
+                        stop_loss: float, pip_size: float = 0.0001, pip_value: float = 10.0) -> dict:
+    stop_distance = abs(entry_price - stop_loss)
+    stop_pips = round(stop_distance / pip_size, 1) if pip_size else 0
+    lots = position_size(balance, risk_percent, stop_pips, pip_value) if stop_pips else 0.0
+    risk_amount = round(balance * (risk_percent / 100), 2)
+    return {
+        "position_size_lots": lots, "stop_loss_pips": stop_pips,
+        "risk_amount": risk_amount, "stop_distance_price": round(stop_distance, 5),
     }

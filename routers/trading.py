@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Cookie, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -14,6 +16,18 @@ def _auth(session_token: str | None = Cookie(default=None)):
     user = get_current_user(session_token)
     if user["role"] not in ("ADMIN", "TRADER"):
         raise HTTPException(403, "TRADER or ADMIN role required")
+
+    # Subscription gate: only enforced if a subscription row actually exists
+    # for this user (i.e. they came through the paid signup flow). Accounts
+    # created directly by an admin with no subscription row are unaffected —
+    # that's the intended escape hatch for admin/test accounts.
+    if user["role"] == "TRADER":
+        with get_db() as conn:
+            sub = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user["id"],)).fetchone()
+        if sub:
+            period_end = datetime.fromisoformat(sub["current_period_end"])
+            if sub["status"] != "active" or period_end < datetime.utcnow():
+                raise HTTPException(402, "Your subscription has expired. Please renew to continue trading.")
     return user
 
 
@@ -22,6 +36,7 @@ class TradeRequest(BaseModel):
     volume: float = 0.10
     sl: float | None = None
     tp: float | None = None
+    strategy: str | None = None
 
 
 @router.post("/trade/buy")
@@ -36,17 +51,14 @@ async def trade_sell(payload: TradeRequest, user=Depends(_auth)):
 
 async def _execute_trade(payload: TradeRequest, direction: str, user: dict):
     with get_db() as conn:
-        settings_row = conn.execute(
-            "SELECT max_trades FROM settings WHERE user_id = ?", (user["id"],)
-        ).fetchone()
+        settings_row = conn.execute("SELECT max_trades FROM settings WHERE user_id = ?", (user["id"],)).fetchone()
         open_count = conn.execute(
             "SELECT COUNT(*) c FROM trades WHERE user_id = ? AND status = 'OPEN'", (user["id"],)
         ).fetchone()["c"]
 
     max_trades = settings_row["max_trades"] if settings_row else 5
     allowed, reason = risk_manager.check_trade_allowed(
-        open_trades=open_count, max_trades=max_trades,
-        daily_loss_percent=0, max_daily_loss_percent=100,
+        open_trades=open_count, max_trades=max_trades, daily_loss_percent=0, max_daily_loss_percent=100,
     )
     if not allowed:
         raise HTTPException(400, reason)
@@ -57,9 +69,10 @@ async def _execute_trade(payload: TradeRequest, direction: str, user: dict):
 
     with get_db() as conn:
         conn.execute(
-            "INSERT INTO trades (user_id, symbol, type, volume, open_price, status) "
-            "VALUES (?, ?, ?, ?, ?, 'OPEN')",
-            (user["id"], payload.symbol, direction, payload.volume, result.get("price")),
+            "INSERT INTO trades (user_id, symbol, type, volume, open_price, sl, tp, status, strategy) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)",
+            (user["id"], payload.symbol, direction, payload.volume, result.get("price"),
+             payload.sl, payload.tp, payload.strategy),
         )
     log_action(user["id"], f"TRADE_{direction}", f"{payload.symbol} vol={payload.volume}")
     await broadcast({"event": "trade_opened", "data": result})
@@ -87,8 +100,6 @@ async def trade_close(payload: CloseRequest, user=Depends(_auth)):
     await broadcast({"event": "trade_closed", "data": result})
     return result
 
-
-# --- Bot control -----------------------------------------------------------
 
 @router.post("/bot/start")
 async def bot_start(user=Depends(_auth)):
@@ -119,7 +130,5 @@ async def bot_stop(user=Depends(_auth)):
 @router.get("/bot/status")
 def bot_status(user=Depends(_auth)):
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT running FROM bot_status WHERE user_id = ?", (user["id"],)
-        ).fetchone()
+        row = conn.execute("SELECT running FROM bot_status WHERE user_id = ?", (user["id"],)).fetchone()
     return {"running": bool(row["running"]) if row else False}

@@ -1,18 +1,14 @@
 """
 mt5_connector.py
 
-Wraps the MetaApi cloud SDK (https://metaapi.cloud) to get real-time MT5
-account data, positions, prices, and trade execution — from a plain Linux
-host like Render. The old `MetaTrader5` Python package only runs on
-Windows next to a live MT5 terminal, which Render can't do; MetaApi runs
-the terminal in their cloud and exposes it over an async API instead.
+All public methods are `async def` so the same code path works whether the
+underlying data source is instant (mock) or a real network round-trip
+(MetaApi.cloud). Mode is chosen automatically at startup:
 
-Falls back to deterministic MOCK data if METAAPI_TOKEN / METAAPI_ACCOUNT_ID
-aren't set, so local development and the rest of the platform keep working
-without a live broker connection.
-
-Every method here is now `async` — callers (routers, bot_engine, etc.) need
-`await connector.get_account()` instead of `connector.get_account()`.
+  1. METAAPI_TOKEN + METAAPI_ACCOUNT_ID set  -> real MT5 data via MetaApi.cloud
+  2. MT5_LOGIN set AND the native `MetaTrader5` package is importable
+     -> native MT5 (Windows only)
+  3. Otherwise -> mock mode: deterministic simulated data.
 """
 from __future__ import annotations
 
@@ -23,169 +19,193 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 try:
-    from metaapi_cloud_sdk import MetaApi  # type: ignore
-    METAAPI_AVAILABLE = True
+    import MetaTrader5 as mt5_native  # type: ignore
+    NATIVE_MT5_AVAILABLE = True
+except ImportError:
+    mt5_native = None
+    NATIVE_MT5_AVAILABLE = False
+
+try:
+    from metaapi_cloud_sdk import MetaApi
+    METAAPI_SDK_AVAILABLE = True
 except ImportError:
     MetaApi = None
-    METAAPI_AVAILABLE = False
+    METAAPI_SDK_AVAILABLE = False
+
+TIMEFRAME_MAP_METAAPI = {
+    "M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m",
+    "H1": "1h", "H4": "4h", "D1": "1d",
+}
 
 
 class MT5Connector:
     def __init__(self):
-        self.token = os.getenv("METAAPI_TOKEN")
-        self.account_id = os.getenv("METAAPI_ACCOUNT_ID")
-        self.mock_mode = not METAAPI_AVAILABLE or not self.token or not self.account_id
-
-        self.api: Optional["MetaApi"] = None
-        self.account = None
-        self.connection = None
         self.connected = False
+        self.mode = "mock"
+        self.server = "Mock"
 
-    # ------------------------------------------------------------------
-    # Connection lifecycle
-    # ------------------------------------------------------------------
+        self.metaapi_token = os.getenv("METAAPI_TOKEN")
+        self.metaapi_account_id = os.getenv("METAAPI_ACCOUNT_ID")
+        self.mt5_login = os.getenv("MT5_LOGIN")
+        self.mt5_password = os.getenv("MT5_PASSWORD")
+        self.mt5_server = os.getenv("MT5_SERVER")
+
+        self._metaapi_connection = None
+
+        if self.metaapi_token and self.metaapi_account_id and METAAPI_SDK_AVAILABLE:
+            self.mode = "metaapi"
+        elif self.mt5_login and NATIVE_MT5_AVAILABLE:
+            self.mode = "native"
+        else:
+            self.mode = "mock"
+
+        self.mock_mode = self.mode == "mock"
+
     async def initialize(self) -> bool:
-        if self.mock_mode:
+        try:
+            if self.mode == "metaapi":
+                api = MetaApi(token=self.metaapi_token)
+                account = await api.metatrader_account_api.get_account(account_id=self.metaapi_account_id)
+                connection = account.get_rpc_connection()
+                await connection.connect()
+                await connection.wait_synchronized()
+                self._metaapi_connection = connection
+                self._metaapi_account = account
+                self.server = getattr(account, "server", "MetaApi")
+                self.connected = True
+                return True
+
+            if self.mode == "native":
+                ok = mt5_native.initialize()
+                if ok and self.mt5_password and self.mt5_server:
+                    ok = mt5_native.login(int(self.mt5_login), password=self.mt5_password, server=self.mt5_server)
+                self.connected = bool(ok)
+                self.server = self.mt5_server or "MT5"
+                return self.connected
+
             self.connected = True
+            self.server = "MockBroker-Demo"
             return True
 
-        self.api = MetaApi(token=self.token)
-        self.account = await self.api.metatrader_account_api.get_account(self.account_id)
-
-        # Make sure the MetaApi-hosted terminal is actually deployed and running
-        if self.account.state not in ("DEPLOYED",):
-            await self.account.deploy()
-        await self.account.wait_connected()
-
-        self.connection = self.account.get_rpc_connection()
-        await self.connection.connect()
-        await self.connection.wait_synchronized()
-
-        self.connected = True
-        return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt5_connector] initialize() failed in mode={self.mode}: {e} — falling back to mock")
+            self.mode = "mock"
+            self.mock_mode = True
+            self.connected = True
+            self.server = "MockBroker-Demo"
+            return True
 
     async def shutdown(self):
-        if not self.mock_mode and self.connection:
-            await self.connection.close()
+        if self.mode == "native" and NATIVE_MT5_AVAILABLE:
+            mt5_native.shutdown()
         self.connected = False
 
-    # ------------------------------------------------------------------
-    # Account / positions
-    # ------------------------------------------------------------------
     async def get_account(self) -> dict:
-        if self.mock_mode:
+        if self.mode == "metaapi":
+            info = await self._metaapi_connection.get_account_information()
             return {
-                "balance": 10432.55,
-                "equity": 10611.20,
-                "margin": 210.00,
-                "free_margin": 10401.20,
-                "margin_level": 5053.9,
-                "currency": "USD",
-                "leverage": 100,
-                "server": "MockBroker-Demo",
-                "mock": True,
+                "balance": info["balance"], "equity": info["equity"],
+                "margin": info.get("margin", 0), "free_margin": info.get("freeMargin", 0),
+                "margin_level": info.get("marginLevel", 0), "currency": info.get("currency", "USD"),
+                "leverage": info.get("leverage", 0), "server": self.server, "mock": False,
             }
-
-        info = await self.connection.get_account_information()
+        if self.mode == "native":
+            info = mt5_native.account_info()
+            if info is None:
+                raise RuntimeError("MT5 account_info() returned None - not connected")
+            return {
+                "balance": info.balance, "equity": info.equity, "margin": info.margin,
+                "free_margin": info.margin_free, "margin_level": info.margin_level,
+                "currency": info.currency, "leverage": info.leverage, "server": info.server, "mock": False,
+            }
         return {
-            "balance": info["balance"],
-            "equity": info["equity"],
-            "margin": info["margin"],
-            "free_margin": info["freeMargin"],
-            "margin_level": info.get("marginLevel", 0),
-            "currency": info["currency"],
-            "leverage": info["leverage"],
-            "server": info.get("server", ""),
-            "mock": False,
+            "balance": 10432.55, "equity": 10611.20, "margin": 210.00,
+            "free_margin": 10401.20, "margin_level": 5053.9, "currency": "USD",
+            "leverage": 100, "server": "MockBroker-Demo", "mock": True,
         }
 
     async def get_positions(self) -> list[dict]:
-        if self.mock_mode:
-            return [
-                {
-                    "ticket": 1001,
-                    "symbol": "XAUUSD",
-                    "type": "BUY",
-                    "volume": 0.10,
-                    "open_price": 2385.20,
-                    "current_price": 2391.75,
-                    "profit": 65.50,
-                },
-                {
-                    "ticket": 1002,
-                    "symbol": "EURUSD",
-                    "type": "SELL",
-                    "volume": 0.25,
-                    "open_price": 1.0862,
-                    "current_price": 1.0849,
-                    "profit": 32.50,
-                },
-            ]
-
-        positions = await self.connection.get_positions()
-        return [{
-            "ticket": p["id"],
-            "symbol": p["symbol"],
-            "type": p["type"].replace("POSITION_TYPE_", ""),  # e.g. POSITION_TYPE_BUY -> BUY
-            "volume": p["volume"],
-            "open_price": p["openPrice"],
-            "current_price": p["currentPrice"],
-            "profit": p["profit"],
-        } for p in positions]
+        if self.mode == "metaapi":
+            positions = await self._metaapi_connection.get_positions()
+            return [{
+                "ticket": p["id"], "symbol": p["symbol"],
+                "type": "BUY" if p["type"] == "POSITION_TYPE_BUY" else "SELL",
+                "volume": p["volume"], "open_price": p["openPrice"],
+                "current_price": p["currentPrice"], "profit": p["profit"],
+            } for p in positions]
+        if self.mode == "native":
+            positions = mt5_native.positions_get()
+            if positions is None:
+                return []
+            return [{
+                "ticket": p.ticket, "symbol": p.symbol, "type": "BUY" if p.type == 0 else "SELL",
+                "volume": p.volume, "open_price": p.price_open, "current_price": p.price_current,
+                "profit": p.profit,
+            } for p in positions]
+        return [
+            {"ticket": 1001, "symbol": "XAUUSD", "type": "BUY", "volume": 0.10,
+             "open_price": 2385.20, "current_price": 2391.75, "profit": 65.50},
+            {"ticket": 1002, "symbol": "EURUSD", "type": "SELL", "volume": 0.25,
+             "open_price": 1.0862, "current_price": 1.0849, "profit": 32.50},
+        ]
 
     async def get_history(self, days: int = 30) -> list[dict]:
-        if self.mock_mode:
-            base = datetime.utcnow()
-            history = []
-            for i in range(10):
-                history.append({
-                    "ticket": 900 + i,
-                    "symbol": random.choice(["XAUUSD", "EURUSD", "NAS100"]),
-                    "type": random.choice(["BUY", "SELL"]),
-                    "volume": round(random.uniform(0.05, 0.5), 2),
-                    "profit": round(random.uniform(-40, 90), 2),
-                    "closed_at": (base - timedelta(days=i)).isoformat(),
-                })
-            return history
-
-        start_time = datetime.now() - timedelta(days=days)
-        deals = await self.connection.get_deals_by_time_range(start_time, datetime.now())
+        if self.mode == "metaapi":
+            start_time = datetime.utcnow() - timedelta(days=days)
+            deals = await self._metaapi_connection.get_deals_by_time_range(start_time, datetime.utcnow())
+            return [{
+                "ticket": d.get("id"), "symbol": d.get("symbol", ""),
+                "type": "BUY" if d.get("type") == "DEAL_TYPE_BUY" else "SELL",
+                "volume": d.get("volume", 0), "profit": d.get("profit", 0),
+                "closed_at": str(d.get("time", "")),
+            } for d in deals if d.get("symbol")]
+        if self.mode == "native":
+            date_from = datetime.now() - timedelta(days=days)
+            deals = mt5_native.history_deals_get(date_from, datetime.now())
+            if deals is None:
+                return []
+            return [{
+                "ticket": d.ticket, "symbol": d.symbol, "type": "BUY" if d.type == 0 else "SELL",
+                "volume": d.volume, "profit": d.profit, "closed_at": datetime.fromtimestamp(d.time).isoformat(),
+            } for d in deals]
+        base = datetime.utcnow()
         return [{
-            "ticket": d["id"],
-            "symbol": d.get("symbol", ""),
-            "type": d.get("type", "").replace("DEAL_TYPE_", ""),
-            "volume": d.get("volume", 0),
-            "profit": d.get("profit", 0),
-            "closed_at": d["time"].isoformat() if hasattr(d["time"], "isoformat") else d["time"],
-        } for d in deals]
+            "ticket": 900 + i, "symbol": random.choice(["XAUUSD", "EURUSD", "NAS100"]),
+            "type": random.choice(["BUY", "SELL"]), "volume": round(random.uniform(0.05, 0.5), 2),
+            "profit": round(random.uniform(-40, 90), 2), "closed_at": (base - timedelta(days=i)).isoformat(),
+        } for i in range(10)]
 
-    # ------------------------------------------------------------------
-    # Price data
-    # ------------------------------------------------------------------
     async def get_rates(self, symbol: str, timeframe: str = "M15", count: int = 100) -> list[dict]:
-        """Return OHLC candles, newest last."""
-        if self.mock_mode:
-            return self._mock_rates(symbol, count)
-
-        # MetaApi's historical candles endpoint is only guaranteed on G1
-        # infrastructure; if your account is G2 this may raise — in that
-        # case fall back to building candles from get_symbol_price polling,
-        # or ask MetaApi support which tier your account is on.
-        tf_map = {"M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m", "H1": "1h", "H4": "4h", "D1": "1d"}
-        candles = await self.account.get_historical_candles(
-            symbol=symbol, timeframe=tf_map.get(timeframe, "15m"),
-            start_time=datetime.now(), limit=count,
-        )
-        return [{
-            "time": int(c["time"].timestamp()) if hasattr(c["time"], "timestamp") else c["time"],
-            "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
-            "volume": c.get("tickVolume", 0),
-        } for c in candles]
+        if self.mode == "metaapi":
+            tf = TIMEFRAME_MAP_METAAPI.get(timeframe, "15m")
+            raw = await self._metaapi_account.get_historical_candles(symbol=symbol, timeframe=tf, limit=count)
+            return [{
+                "time": int(c["time"].timestamp()) if hasattr(c["time"], "timestamp") else c["time"],
+                "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
+                "volume": c.get("tickVolume", 0),
+            } for c in raw]
+        if self.mode == "native":
+            tf_map = {
+                "M1": mt5_native.TIMEFRAME_M1, "M5": mt5_native.TIMEFRAME_M5, "M15": mt5_native.TIMEFRAME_M15,
+                "M30": mt5_native.TIMEFRAME_M30, "H1": mt5_native.TIMEFRAME_H1, "H4": mt5_native.TIMEFRAME_H4,
+                "D1": mt5_native.TIMEFRAME_D1,
+            }
+            rates = mt5_native.copy_rates_from_pos(symbol, tf_map.get(timeframe, mt5_native.TIMEFRAME_M15), 0, count)
+            if rates is None:
+                return []
+            return [{
+                "time": int(r["time"]), "open": float(r["open"]), "high": float(r["high"]),
+                "low": float(r["low"]), "close": float(r["close"]), "volume": int(r["tick_volume"]),
+            } for r in rates]
+        return self._mock_rates(symbol, count)
 
     def _mock_rates(self, symbol: str, count: int) -> list[dict]:
         seed = sum(ord(c) for c in symbol)
-        rng = random.Random(seed + int(time.time() // 3600))  # stable within the hour
-        base_prices = {"XAUUSD": 2390.0, "EURUSD": 1.086, "NAS100": 19800.0, "GBPUSD": 1.271, "BTCUSD": 63500.0}
+        rng = random.Random(seed + int(time.time() // 3600))
+        base_prices = {"XAUUSD": 2390.0, "EURUSD": 1.086, "NAS100": 19800.0, "GBPUSD": 1.271,
+                        "USDJPY": 155.2, "USDCHF": 0.905, "AUDUSD": 0.658, "NZDUSD": 0.605,
+                        "USDCAD": 1.365, "US30": 39500.0, "SPX500": 5450.0, "XAGUSD": 29.4,
+                        "BTCUSD": 63500.0, "ETHUSD": 3400.0}
         price = base_prices.get(symbol, 100.0)
         candles = []
         now = int(time.time())
@@ -204,49 +224,76 @@ class MT5Connector:
             price = close_p
         return candles
 
-    # ------------------------------------------------------------------
-    # Orders
-    # ------------------------------------------------------------------
     async def open_trade(self, symbol: str, direction: str, volume: float,
                           sl: Optional[float] = None, tp: Optional[float] = None) -> dict:
-        if self.mock_mode:
-            price = self._mock_rates(symbol, 1)[0]["close"]
+        if self.mode == "metaapi":
+            try:
+                if direction == "BUY":
+                    result = await self._metaapi_connection.create_market_buy_order(
+                        symbol=symbol, volume=volume, stop_loss=sl, take_profit=tp,
+                        options={"comment": "QUANTIS order"},
+                    )
+                else:
+                    result = await self._metaapi_connection.create_market_sell_order(
+                        symbol=symbol, volume=volume, stop_loss=sl, take_profit=tp,
+                        options={"comment": "QUANTIS order"},
+                    )
+                return {
+                    "success": True, "ticket": result.get("orderId") or result.get("positionId"),
+                    "symbol": symbol, "type": direction, "volume": volume,
+                    "price": result.get("price"), "sl": sl, "tp": tp, "mock": False,
+                }
+            except Exception as e:  # noqa: BLE001
+                return {"success": False, "error": str(e)}
+
+        if self.mode == "native":
+            order_type = mt5_native.ORDER_TYPE_BUY if direction == "BUY" else mt5_native.ORDER_TYPE_SELL
+            tick = mt5_native.symbol_info_tick(symbol)
+            price = tick.ask if direction == "BUY" else tick.bid
+            request = {
+                "action": mt5_native.TRADE_ACTION_DEAL, "symbol": symbol, "volume": volume,
+                "type": order_type, "price": price, "sl": sl or 0.0, "tp": tp or 0.0,
+                "deviation": 20, "magic": 20260101, "comment": "QUANTIS order",
+                "type_time": mt5_native.ORDER_TIME_GTC, "type_filling": mt5_native.ORDER_FILLING_IOC,
+            }
+            result = mt5_native.order_send(request)
             return {
-                "success": True, "ticket": random.randint(100000, 999999),
-                "symbol": symbol, "type": direction, "volume": volume,
-                "price": price, "sl": sl, "tp": tp, "mock": True,
+                "success": result.retcode == mt5_native.TRADE_RETCODE_DONE, "ticket": result.order,
+                "symbol": symbol, "type": direction, "volume": volume, "price": price,
+                "sl": sl, "tp": tp, "retcode": result.retcode, "mock": False,
             }
 
-        if direction == "BUY":
-            result = await self.connection.create_market_buy_order(
-                symbol=symbol, volume=volume, stop_loss=sl, take_profit=tp,
-                options={"comment": "AI dashboard order"},
-            )
-        else:
-            result = await self.connection.create_market_sell_order(
-                symbol=symbol, volume=volume, stop_loss=sl, take_profit=tp,
-                options={"comment": "AI dashboard order"},
-            )
-
+        price = self._mock_rates(symbol, 1)[0]["close"]
         return {
-            "success": result.get("numericCode") == 0,
-            "ticket": result.get("orderId") or result.get("positionId"),
+            "success": True, "ticket": random.randint(100000, 999999),
             "symbol": symbol, "type": direction, "volume": volume,
-            "sl": sl, "tp": tp,
-            "retcode": result.get("stringCode"), "mock": False,
+            "price": price, "sl": sl, "tp": tp, "mock": True,
         }
 
-    async def close_trade(self, ticket: int) -> dict:
-        if self.mock_mode:
-            return {"success": True, "ticket": ticket, "mock": True}
+    async def close_trade(self, ticket) -> dict:
+        if self.mode == "metaapi":
+            try:
+                await self._metaapi_connection.close_position(position_id=str(ticket))
+                return {"success": True, "ticket": ticket, "mock": False}
+            except Exception as e:  # noqa: BLE001
+                return {"success": False, "error": str(e)}
+        if self.mode == "native":
+            positions = mt5_native.positions_get(ticket=ticket)
+            if not positions:
+                return {"success": False, "error": "Position not found"}
+            pos = positions[0]
+            close_type = mt5_native.ORDER_TYPE_SELL if pos.type == 0 else mt5_native.ORDER_TYPE_BUY
+            tick = mt5_native.symbol_info_tick(pos.symbol)
+            price = tick.bid if pos.type == 0 else tick.ask
+            request = {
+                "action": mt5_native.TRADE_ACTION_DEAL, "symbol": pos.symbol, "volume": pos.volume,
+                "type": close_type, "position": ticket, "price": price, "deviation": 20,
+                "magic": 20260101, "comment": "QUANTIS close",
+                "type_time": mt5_native.ORDER_TIME_GTC, "type_filling": mt5_native.ORDER_FILLING_IOC,
+            }
+            result = mt5_native.order_send(request)
+            return {"success": result.retcode == mt5_native.TRADE_RETCODE_DONE, "ticket": ticket, "retcode": result.retcode}
+        return {"success": True, "ticket": ticket, "mock": True}
 
-        result = await self.connection.close_position(position_id=str(ticket))
-        return {
-            "success": result.get("numericCode") == 0,
-            "ticket": ticket,
-            "retcode": result.get("stringCode"),
-        }
 
-
-# Singleton instance used across the app
 connector = MT5Connector()
