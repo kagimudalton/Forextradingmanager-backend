@@ -10,9 +10,12 @@ python-multipart==0.0.9
 # in mock mode automatically. Uncomment once you have a MetaApi account:
 # metaapi-cloud-sdk==27.0.0
 
-# Payments (Flutterwave) use Python's built-in urllib — no extra package
-# needed. Just set FLW_SECRET_KEY and related env vars on Render (see
-# services/flutterwave.py for the full list and setup steps).
+# Payments (Pesapal API 3.0) use Python's built-in urllib — no extra
+# package needed. Set PESAPAL_CONSUMER_KEY, PESAPAL_CONSUMER_SECRET, and
+# PESAPAL_ENVIRONMENT (sandbox|production) on Render — see
+# services/pesapal.py for the full list and setup steps. Render's
+# RENDER_EXTERNAL_URL is used automatically to register the IPN endpoint;
+# no manual dashboard configuration required.
 
 # Optional: real Economic Calendar via Finnhub instead of mock events.
 # Requires a free FINNHUB_API_KEY env var (finnhub.io, no card). Uses

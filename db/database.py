@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS bot_status (
 );
 
 -- Signup requests: created the moment someone fills the signup form, before
--- payment. Moves pending -> paid (once Flutterwave confirms) -> approved
+-- payment. Moves pending -> paid (once Pesapal confirms) -> approved
 -- (once an admin clicks Approve) or rejected. Only 'approved' rows get a
 -- real row in `users`.
 CREATE TABLE IF NOT EXISTS pending_signups (
@@ -142,6 +142,10 @@ MIGRATIONS = [
     "ALTER TABLE trades ADD COLUMN notes TEXT",
     "ALTER TABLE trades ADD COLUMN emotion TEXT",
     "ALTER TABLE users ADD COLUMN email TEXT",
+    # Payment provider switched from Flutterwave to Pesapal — flw_transaction_id
+    # is left in place (unused, harmless) rather than dropped, since SQLite
+    # column drops are riskier than an unused nullable column sitting idle.
+    "ALTER TABLE pending_signups ADD COLUMN pesapal_order_tracking_id TEXT",
 ]
 
 

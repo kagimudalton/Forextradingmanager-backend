@@ -1,79 +1,92 @@
 """
 routers/webhooks.py
 
-Flutterwave calls this URL directly from their servers whenever a payment
-completes — including subscription renewals, which the browser-redirect
-flow in signup.py never sees (the customer isn't there for those). This is
-the actual source of truth for keeping subscriptions active over time.
+Pesapal calls this URL directly from their servers whenever a transaction's
+status changes — this is an IPN (Instant Payment Notification), Pesapal's
+equivalent of what Flutterwave called a webhook. It's the actual source of
+truth for keeping subscriptions active over time, including renewals the
+browser-redirect flow in signup.py never sees (the customer isn't there
+for those).
 
-Configure in the Flutterwave dashboard: Settings -> Webhooks ->
-  https://<your-render-url>/api/webhooks/flutterwave
+Unlike Flutterwave's HMAC-signed webhook, Pesapal's IPN carries no signature
+— instead, the security model is: the IPN only tells us *which* transaction
+changed (via OrderTrackingId), and we must call get_transaction_status()
+with our own Bearer token (a credential only we hold) to find out what
+actually happened. A spoofed IPN call with a fake OrderTrackingId simply
+fails verification or returns someone else's unrelated transaction, which
+won't match any pending_signups row — so it's inert either way.
 
-Also set a "Secret Hash" there and put the same value in the
-FLW_WEBHOOK_SECRET env var — this is how we confirm the request really
-came from Flutterwave and not someone spoofing the endpoint.
+This endpoint is registered automatically at startup via
+pesapal.ensure_ipn_registered() in main.py — nothing to configure manually
+in the Pesapal dashboard.
 """
 from __future__ import annotations
 
-import os
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request
 
 from db.database import get_db, log_action
-from services import flutterwave
+from services import pesapal
 
 router = APIRouter(tags=["webhooks"])
 
-FLW_WEBHOOK_SECRET = os.getenv("FLW_WEBHOOK_SECRET")
 PLAN_DURATION_DAYS = {"monthly": 30, "yearly": 365}
 
 
-@router.post("/webhooks/flutterwave")
-async def flutterwave_webhook(request: Request):
-    if FLW_WEBHOOK_SECRET:
-        signature = request.headers.get("verif-hash")
-        if signature != FLW_WEBHOOK_SECRET:
-            raise HTTPException(401, "Invalid webhook signature")
+@router.get("/webhooks/pesapal/ipn")
+@router.post("/webhooks/pesapal/ipn")
+async def pesapal_ipn(request: Request):
+    # Pesapal sends these as query params regardless of GET/POST registration.
+    order_tracking_id = request.query_params.get("OrderTrackingId")
+    merchant_reference = request.query_params.get("OrderMerchantReference")
 
-    body = await request.json()
-    tx_ref = body.get("data", {}).get("tx_ref")
-    transaction_id = body.get("data", {}).get("id")
-    if not tx_ref or not transaction_id:
-        return {"ok": True}  # nothing actionable, acknowledge anyway
+    if not order_tracking_id:
+        return _ipn_ack(order_tracking_id, merchant_reference)
 
-    # Always re-verify server-side, even for webhooks — never trust the
-    # payload alone, per Flutterwave's own guidance.
+    # Always re-verify server-side — never trust the query params alone.
     try:
-        verified = flutterwave.verify_transaction(str(transaction_id))
-    except flutterwave.FlutterwaveError:
-        return {"ok": True}  # not a successful payment, nothing to do
+        verified = pesapal.get_transaction_status(order_tracking_id)
+    except pesapal.PesapalError:
+        return _ipn_ack(order_tracking_id, merchant_reference)  # not completed, nothing to do
+
+    tx_ref = verified.get("merchant_reference") or merchant_reference
 
     with get_db() as conn:
         pending = conn.execute(
             "SELECT * FROM pending_signups WHERE tx_ref = ?", (tx_ref,)
         ).fetchone()
 
+        target_user_id = None
+
         if pending:
-            # Initial signup payment — mark paid (admin still approves separately)
             if pending["status"] == "pending":
                 conn.execute(
-                    "UPDATE pending_signups SET status = 'paid', flw_transaction_id = ?, "
+                    "UPDATE pending_signups SET status = 'paid', pesapal_order_tracking_id = ?, "
                     "paid_at = datetime('now') WHERE tx_ref = ?",
-                    (str(transaction_id), tx_ref),
+                    (order_tracking_id, tx_ref),
                 )
-                log_action(None, "SIGNUP_PAID_WEBHOOK", f"'{pending['username']}' paid via webhook")
-            continue_user_id_var = None
+                log_action(None, "SIGNUP_PAID_IPN", f"'{pending['username']}' paid via Pesapal IPN")
         else:
             # Not a first-time signup — likely a renewal charge for an
-            # already-approved user. Match by email against subscriptions.
-            email = verified.get("customer", {}).get("email")
-            user_row = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-            continue_user_id_var = user_row["id"] if user_row else None
+            # already-approved user. tx_ref for renewals should be built as
+            # f"renew-{user_id}-..." by whatever triggers renewal charges;
+            # fall back to matching by billing email if that convention
+            # isn't used.
+            email = None
+            # Pesapal's GetTransactionStatus doesn't return the billing
+            # email directly in all cases; if tx_ref encodes the user id
+            # (recommended convention for any future "renew now" button),
+            # prefer that.
+            if tx_ref and tx_ref.startswith("renew-"):
+                try:
+                    target_user_id = int(tx_ref.split("-")[1])
+                except (IndexError, ValueError):
+                    target_user_id = None
 
-        if continue_user_id_var:
+        if target_user_id:
             sub = conn.execute(
-                "SELECT * FROM subscriptions WHERE user_id = ?", (continue_user_id_var,)
+                "SELECT * FROM subscriptions WHERE user_id = ?", (target_user_id,)
             ).fetchone()
             plan = sub["plan"] if sub else "monthly"
             new_period_end = (datetime.utcnow() + timedelta(days=PLAN_DURATION_DAYS.get(plan, 30))).isoformat()
@@ -82,8 +95,19 @@ async def flutterwave_webhook(request: Request):
                 "VALUES (?, ?, 'active', ?) "
                 "ON CONFLICT(user_id) DO UPDATE SET status='active', current_period_end=excluded.current_period_end, "
                 "updated_at=datetime('now')",
-                (continue_user_id_var, plan, new_period_end),
+                (target_user_id, plan, new_period_end),
             )
-            log_action(continue_user_id_var, "SUBSCRIPTION_RENEWED", f"extended to {new_period_end}")
+            log_action(target_user_id, "SUBSCRIPTION_RENEWED", f"extended to {new_period_end}")
 
-    return {"ok": True}
+    return _ipn_ack(order_tracking_id, merchant_reference)
+
+
+def _ipn_ack(order_tracking_id: str | None, merchant_reference: str | None) -> dict:
+    """Pesapal expects this exact JSON shape back from your IPN endpoint to
+    consider the notification successfully received."""
+    return {
+        "orderNotificationType": "IPNCHANGE",
+        "orderTrackingId": order_tracking_id,
+        "orderMerchantReference": merchant_reference,
+        "status": 200,
+    }

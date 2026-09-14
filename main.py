@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from db.database import init_db, get_db
 from services.security import hash_password
 from services.mt5_connector import connector
+from services import pesapal
 import ws_manager
 
 from routers import (
@@ -54,8 +55,26 @@ async def startup():
     init_db()
     await connector.initialize()
     _seed_admin()
+    _register_pesapal_ipn()
     asyncio.create_task(_price_ticker())
     asyncio.create_task(bot_engine.bot_loop())
+
+
+def _register_pesapal_ipn():
+    """Registers this backend's IPN endpoint with Pesapal so payment
+    confirmations can reach us. Non-fatal on failure — the rest of the app
+    (trading, dashboard, etc.) must still start even if payments aren't
+    configured yet (e.g. PESAPAL_CONSUMER_KEY not set during early setup)."""
+    backend_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BACKEND_PUBLIC_URL")
+    if not backend_url:
+        print("[pesapal] No RENDER_EXTERNAL_URL or BACKEND_PUBLIC_URL set — skipping IPN registration "
+              "(signup payments won't work until this is configured)")
+        return
+    try:
+        ipn_id = pesapal.ensure_ipn_registered(backend_url)
+        print(f"[pesapal] IPN registered successfully (ipn_id={ipn_id}, env={pesapal.PESAPAL_ENVIRONMENT})")
+    except Exception as e:  # noqa: BLE001
+        print(f"[pesapal] IPN registration failed — signup payments will not work until this is fixed: {e}")
 
 
 def _seed_admin():

@@ -1,14 +1,14 @@
 """
 routers/signup.py
 
-Implements exactly the flow you described:
+Same flow as before, now backed by Pesapal instead of Flutterwave:
   1. Visitor fills in email/username/password + picks a plan (no auth needed —
      this is the public signup page)
-  2. We create a `pending_signups` row and get a Flutterwave hosted checkout
-     link, redirect them there
-  3. They pay (MTN, Airtel, or card — Flutterwave's hosted page handles this)
-  4. Flutterwave redirects back to us. We NEVER trust that redirect alone —
-     we call verify_transaction() server-side. Only then does the row flip
+  2. We create a `pending_signups` row and submit a Pesapal order, getting
+     back a redirect_url to send them to
+  3. They pay on Pesapal's hosted page (mobile money, card, etc.)
+  4. Pesapal redirects back to us. We NEVER trust that redirect alone — we
+     call get_transaction_status() server-side. Only then does the row flip
      to 'paid'.
   5. The admin sees it in the Admin Panel's "Pending Signups" list and gets
      an alert (a log entry — visible immediately in Admin Panel > Logs).
@@ -16,7 +16,7 @@ Implements exactly the flow you described:
      can now log in.
 
 No account is ever created just because a payment succeeded — approval is
-a separate, deliberate admin action, exactly as you specified.
+a separate, deliberate admin action, unchanged from before.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from pydantic import BaseModel, EmailStr
 
 from db.database import get_db, log_action
 from services.security import hash_password
-from services import flutterwave
+from services import pesapal
 
 router = APIRouter(tags=["signup"])
 
@@ -37,6 +37,7 @@ class SignupRequest(BaseModel):
     username: str
     password: str
     plan: str  # "monthly" | "yearly"
+    phone_number: str | None = None  # optional — improves the mobile money UX on Pesapal's page
 
 
 @router.post("/signup/initiate")
@@ -68,23 +69,30 @@ def initiate_signup(payload: SignupRequest):
         )
 
     try:
-        payment_link = flutterwave.initiate_payment(tx_ref, payload.email, payload.username, payload.plan)
-    except flutterwave.FlutterwaveError as e:
+        order = pesapal.submit_order(tx_ref, payload.plan, payload.email, payload.username, payload.phone_number)
+    except pesapal.PesapalError as e:
         raise HTTPException(502, f"Could not start payment: {e}")
 
-    return {"payment_link": payment_link, "tx_ref": tx_ref}
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE pending_signups SET pesapal_order_tracking_id = ? WHERE tx_ref = ?",
+            (order["order_tracking_id"], tx_ref),
+        )
+
+    return {"payment_link": order["redirect_url"], "tx_ref": tx_ref, "order_tracking_id": order["order_tracking_id"]}
 
 
 class ConfirmRequest(BaseModel):
     tx_ref: str
-    transaction_id: str
+    order_tracking_id: str
 
 
 @router.post("/signup/confirm")
 def confirm_signup(payload: ConfirmRequest):
-    """Called by the frontend once Flutterwave redirects back. This is
-    ONLY a trigger to check — the real confirmation is the server-side
-    verify_transaction() call below, not anything the browser tells us."""
+    """Called by the frontend once Pesapal redirects back to
+    signup.html?step=callback. This is ONLY a trigger to check — the real
+    confirmation is the server-side get_transaction_status() call below,
+    not anything the browser tells us."""
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM pending_signups WHERE tx_ref = ?", (payload.tx_ref,)
@@ -96,20 +104,21 @@ def confirm_signup(payload: ConfirmRequest):
         return {"status": row["status"]}
 
     try:
-        verified = flutterwave.verify_transaction(payload.transaction_id)
-    except flutterwave.FlutterwaveError as e:
+        verified = pesapal.get_transaction_status(payload.order_tracking_id)
+    except pesapal.PesapalError as e:
         raise HTTPException(402, f"Payment could not be verified: {e}")
 
     # Cross-check the verified transaction actually matches this signup
-    # request's tx_ref, so one person can't confirm someone else's row.
-    if verified.get("tx_ref") != row["tx_ref"]:
+    # request's merchant reference, so one person can't confirm someone
+    # else's row using a different order_tracking_id.
+    if verified.get("merchant_reference") != row["tx_ref"]:
         raise HTTPException(400, "Transaction reference mismatch")
 
     with get_db() as conn:
         conn.execute(
-            "UPDATE pending_signups SET status = 'paid', flw_transaction_id = ?, "
+            "UPDATE pending_signups SET status = 'paid', pesapal_order_tracking_id = ?, "
             "paid_at = datetime('now') WHERE tx_ref = ?",
-            (payload.transaction_id, payload.tx_ref),
+            (payload.order_tracking_id, payload.tx_ref),
         )
     log_action(
         None, "SIGNUP_PAID",
