@@ -32,6 +32,13 @@ from services import pesapal
 router = APIRouter(tags=["signup"])
 
 
+@router.get("/signup/plans")
+def get_plans():
+    """Public — lets the signup page show the real prices instead of
+    hardcoding them, so they can never drift from what is actually charged."""
+    return {"currency": pesapal.CURRENCY, "plans": pesapal.PLAN_AMOUNTS}
+
+
 class SignupRequest(BaseModel):
     email: EmailStr
     username: str
