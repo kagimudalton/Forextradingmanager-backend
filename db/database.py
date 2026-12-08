@@ -43,6 +43,15 @@ from pathlib import Path
 from contextlib import contextmanager
 
 TURSO_URL = os.getenv("TURSO_DATABASE_URL")
+# Turso's servers now reject the old WebSocket handshake that libsql-client
+# uses for libsql:// URLs (error: WSServerHandshakeError 400). Talking to the
+# same database over plain HTTPS works, so convert the scheme automatically.
+if TURSO_URL:
+    TURSO_URL = TURSO_URL.strip()
+    for _prefix in ("libsql://", "wss://", "ws://"):
+        if TURSO_URL.startswith(_prefix):
+            TURSO_URL = "https://" + TURSO_URL[len(_prefix):]
+            break
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
 USE_TURSO = bool(TURSO_URL)
 
