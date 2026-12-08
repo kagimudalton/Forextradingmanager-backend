@@ -18,8 +18,7 @@ SETUP:
   2. Get the database URL (starts `libsql://...`) and an auth token from
      the Turso dashboard/CLI.
   3. Set on Render: TURSO_DATABASE_URL, TURSO_AUTH_TOKEN.
-  4. Add `libsql-client` to requirements.txt (see note at bottom of this
-     file's companion instructions).
+  4. No extra package is needed (HTTPS via the Python standard library).
 
 If TURSO_DATABASE_URL is not set, this transparently falls back to a local
 SQLite file — useful for local development, but NOT for Render, since
@@ -37,35 +36,29 @@ rolled back everything rather than committing partial work.
 """
 from __future__ import annotations
 
+import base64
+import json
 import os
 import sqlite3
+import urllib.error
+import urllib.request
 from pathlib import Path
 from contextlib import contextmanager
 
 TURSO_URL = os.getenv("TURSO_DATABASE_URL")
-# Turso's servers now reject the old WebSocket handshake that libsql-client
-# uses for libsql:// URLs (error: WSServerHandshakeError 400). Talking to the
-# same database over plain HTTPS works, so convert the scheme automatically.
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
 if TURSO_URL:
-    TURSO_URL = TURSO_URL.strip()
+    # Talk to Turso over its HTTPS API (works with libsql:// URLs too).
+    # No extra package needed — only the Python standard library.
+    TURSO_URL = TURSO_URL.strip().rstrip("/")
     for _prefix in ("libsql://", "wss://", "ws://"):
         if TURSO_URL.startswith(_prefix):
             TURSO_URL = "https://" + TURSO_URL[len(_prefix):]
             break
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
 USE_TURSO = bool(TURSO_URL)
 
 if USE_TURSO:
-    try:
-        import libsql_client
-    except ImportError as e:
-        raise ImportError(
-            "TURSO_DATABASE_URL is set but the 'libsql-client' package isn't "
-            "installed. Add `libsql-client` to requirements.txt."
-        ) from e
-
-    _client = libsql_client.create_client_sync(url=TURSO_URL, auth_token=TURSO_AUTH_TOKEN)
-
+    pass
 else:
     DB_PATH = Path(__file__).resolve().parent.parent / "data" / "dashboard.db"
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -100,68 +93,145 @@ class _TursoRow:
         return f"<_TursoRow {dict(zip(self._columns, self._values))}>"
 
 
+class TursoError(Exception):
+    pass
+
+
+def _encode_arg(v):
+    if v is None:
+        return {"type": "null"}
+    if isinstance(v, bool):
+        return {"type": "integer", "value": str(int(v))}
+    if isinstance(v, int):
+        return {"type": "integer", "value": str(v)}
+    if isinstance(v, float):
+        return {"type": "float", "value": v}
+    if isinstance(v, (bytes, bytearray)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(v)).decode()}
+    return {"type": "text", "value": str(v)}
+
+
+def _decode_value(v):
+    t = v.get("type")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(v["value"])
+    if t == "float":
+        return float(v["value"])
+    if t == "blob":
+        return base64.b64decode(v.get("base64", ""))
+    return v.get("value")
+
+
+class _Result:
+    def __init__(self, columns, rows, last_insert_rowid):
+        self.columns = columns
+        self.rows = rows
+        self.last_insert_rowid = last_insert_rowid
+
+
 class _TursoCursor:
-    """Mimics sqlite3.Cursor closely enough for this codebase's usage:
-    conn.execute(sql, params) returns one of these, and callers do
-    .fetchone() / .fetchall() / read .lastrowid off it."""
+    """Mimics sqlite3.Cursor: fetchone()/fetchall()/lastrowid."""
 
-    def __init__(self, tx):
-        self._tx = tx
-        self._result = None
-        self.lastrowid = None
-
-    def _run(self, sql: str, params=()):
-        params = tuple(params) if params else ()
-        self._result = self._tx.execute(sql, params)
-
-        # sqlite3's cursor.lastrowid is used throughout this codebase right
-        # after an INSERT. libSQL's ResultSet doesn't reliably expose this
-        # the same way across versions, so for INSERTs we explicitly ask —
-        # one tiny extra round-trip, but correct regardless of client
-        # version, within the SAME transaction so it sees the just-inserted row.
-        if sql.strip().upper().startswith("INSERT"):
-            id_result = self._tx.execute("SELECT last_insert_rowid() AS id")
-            if id_result.rows:
-                self.lastrowid = id_result.rows[0][0]
-        return self
+    def __init__(self, result):
+        self._result = result
+        self.lastrowid = result.last_insert_rowid
 
     def fetchone(self):
-        if not self._result or not self._result.rows:
+        if not self._result.rows:
             return None
-        return _TursoRow(self._result.columns, list(self._result.rows[0]))
+        return _TursoRow(self._result.columns, self._result.rows[0])
 
     def fetchall(self):
-        if not self._result:
-            return []
-        return [_TursoRow(self._result.columns, list(r)) for r in self._result.rows]
+        return [_TursoRow(self._result.columns, r) for r in self._result.rows]
 
 
 class _TursoConnection:
-    """Mimics sqlite3.Connection for the subset of the API this codebase
-    uses: execute(), executescript(), commit(), rollback(), close()."""
+    """Mimics sqlite3.Connection (execute / executescript / commit /
+    rollback / close) on top of Turso's HTTP pipeline API. One request's
+    statements run inside a single transaction held open via a 'baton'."""
 
     def __init__(self):
-        self._tx = _client.transaction()
+        self._baton = None
+        self._base = TURSO_URL
+        self._begun = False
+
+    def _pipeline(self, requests_):
+        body = {"requests": requests_}
+        if self._baton:
+            body["baton"] = self._baton
+        req = urllib.request.Request(
+            f"{self._base}/v2/pipeline",
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {TURSO_AUTH_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            raise TursoError(f"Turso HTTP {e.code}: {detail}") from e
+        except urllib.error.URLError as e:
+            raise TursoError(f"Could not reach Turso: {e.reason}") from e
+        self._baton = data.get("baton")
+        if data.get("base_url"):
+            self._base = data["base_url"].rstrip("/")
+        return data["results"]
+
+    @staticmethod
+    def _stmt(sql, params=()):
+        return {"type": "execute", "stmt": {"sql": sql, "args": [_encode_arg(p) for p in params]}}
+
+    def _run(self, sql, params=()):
+        reqs = []
+        if not self._begun:
+            reqs.append(self._stmt("BEGIN"))
+        reqs.append(self._stmt(sql, params))
+        results = self._pipeline(reqs)
+        self._begun = True
+        res = results[-1]
+        if res.get("type") == "error":
+            raise TursoError(res["error"].get("message", "Turso error"))
+        if len(results) > 1 and results[0].get("type") == "error":
+            raise TursoError(results[0]["error"].get("message", "Turso error"))
+        r = res["response"]["result"]
+        cols = [c.get("name") for c in r.get("cols", [])]
+        rows = [[_decode_value(v) for v in row] for row in r.get("rows", [])]
+        lid = r.get("last_insert_rowid")
+        return _Result(cols, rows, int(lid) if lid is not None else None)
 
     def execute(self, sql: str, params=()):
-        cur = _TursoCursor(self._tx)
-        return cur._run(sql, params)
+        params = tuple(params) if params else ()
+        return _TursoCursor(self._run(sql, params))
 
     def executescript(self, script: str):
-        # Only used for the initial CREATE TABLE schema, which has no
-        # semicolons inside string literals — safe to split naively.
+        # Only used for the CREATE TABLE schema (no semicolons inside strings).
         for stmt in (s.strip() for s in script.split(";")):
             if stmt:
-                self._tx.execute(stmt)
+                self._run(stmt)
+
+    def _finish(self, verb):
+        if self._begun and self._baton:
+            self._pipeline([self._stmt(verb), {"type": "close"}])
+        self._begun = False
+        self._baton = None
 
     def commit(self):
-        self._tx.commit()
+        self._finish("COMMIT")
 
     def rollback(self):
-        self._tx.rollback()
+        try:
+            self._finish("ROLLBACK")
+        except TursoError:
+            pass
 
     def close(self):
-        pass  # transaction already ended via commit()/rollback() above
+        pass
 
 
 def get_connection():
@@ -311,7 +381,7 @@ def init_db():
                 conn.execute(stmt)
             except Exception:
                 # Column already exists — sqlite3 raises OperationalError,
-                # libsql_client raises its own error type; either way this
+                # Turso raises TursoError; either way this
                 # migration is a no-op and safe to ignore.
                 pass
 

@@ -3,9 +3,8 @@ uvicorn[standard]==0.30.6
 pydantic[email]==2.9.2
 python-multipart==0.0.9
 
-# Turso (hosted libSQL) — keeps data across Render redeploys.
-# Used only when TURSO_DATABASE_URL is set; otherwise local SQLite is used.
-libsql-client==0.3.1
+# Turso needs no extra package: db/database.py talks to it over HTTPS
+# using only the Python standard library.
 
 # Optional: enables real-time MT5 data + real order execution via
 # MetaApi.cloud (works on any host, including Render — unlike the native
