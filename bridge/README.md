@@ -1,0 +1,53 @@
+# QUANTIS Bridge — setup (Windows)
+
+The bridge links your MT5 terminal to your QUANTIS backend on Render.
+It only connects OUT to Render. No ports to open, nothing exposed.
+
+## 1. Make a secret key
+In PowerShell:
+
+    [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+
+Copy the long result. This is your secret. Don't share it.
+
+## 2. Add it to Render
+Render > your backend service > Environment > add:
+
+    BRIDGE_SECRET = <the long result>
+
+Save. Render redeploys. (If METAAPI_TOKEN is set, remove it, or MetaApi mode wins.)
+
+## 3. Install on the Windows PC
+1. Install Python 3.9+ from python.org (tick "Add Python to PATH").
+2. Open MetaTrader 5, log in to your Exness DEMO account, and keep it open.
+   In MT5: Tools > Options > Expert Advisors > tick "Allow algorithmic trading".
+3. Put this `bridge` folder anywhere, e.g. C:\quantis-bridge
+4. In PowerShell inside that folder:  `pip install MetaTrader5`
+5. Copy `.env.example` to `.env` and edit it:
+   - BACKEND_URL (already set)
+   - BRIDGE_KEY = the same secret as BRIDGE_SECRET on Render
+   - SYMBOL_SUFFIX: look at MT5 Market Watch. If gold is `XAUUSDm`, keep `m`.
+     If it's `XAUUSD`, leave it empty.
+   - MAX_LOT: largest order the bridge will accept (start small).
+
+## 4. Run
+Double-click `start_bridge.bat` (or run `python quantis_bridge.py`).
+You should see: `MT5 connected ... type=demo` and `Trading ENABLED`.
+In the QUANTIS Admin panel the MT5 status becomes Connected.
+
+Keep the PC on, awake (Power settings: never sleep) and online, with MT5 open.
+
+## Safety built in
+- Real-money accounts are blocked unless you set ALLOW_LIVE=1.
+- ALLOW_TRADING=0 makes the bridge read-only.
+- Orders above MAX_LOT are refused.
+- Orders that wait too long are discarded, never executed late.
+- Orders are never retried automatically.
+
+## Troubleshooting
+- `Symbol 'XAUUSDm' not found`: fix SYMBOL_SUFFIX / SYMBOL_MAP to match Market Watch.
+- `401`: BRIDGE_KEY differs from BRIDGE_SECRET.
+- `Could not start/attach to MT5`: open MT5 and log in first; if needed set MT5_PATH
+  to the full path of terminal64.exe.
+- Dashboard shows "Bridge offline": the script isn't running or the PC is asleep.
+- First scanner load can take ~10 s (many symbols); later loads use a short cache.

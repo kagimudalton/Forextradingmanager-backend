@@ -88,6 +88,8 @@ def logs(limit: int = 100, admin=Depends(_admin_only)):
 
 @router.get("/mt5-status")
 def mt5_status(admin=Depends(_admin_only)):
+    if connector.mode == "bridge":
+        connector._bridge_label()
     return {"connected": connector.connected, "mock_mode": connector.mock_mode, "server": connector.server or "N/A"}
 
 

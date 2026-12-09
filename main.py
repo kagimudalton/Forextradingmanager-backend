@@ -12,7 +12,7 @@ import ws_manager
 
 from routers import (
     auth, dashboard, analysis, trading, admin, reports, scanner,
-    journal, tools, calendar, backtest, signup, webhooks,
+    journal, tools, calendar, backtest, signup, webhooks, bridge,
 )
 from services import bot_engine
 
@@ -43,6 +43,7 @@ app.include_router(calendar.router, prefix="/api")
 app.include_router(backtest.router, prefix="/api")
 app.include_router(signup.router, prefix="/api")
 app.include_router(webhooks.router, prefix="/api")
+app.include_router(bridge.router, prefix="/api")
 
 
 @app.get("/")

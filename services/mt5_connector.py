@@ -6,9 +6,12 @@ underlying data source is instant (mock) or a real network round-trip
 (MetaApi.cloud). Mode is chosen automatically at startup:
 
   1. METAAPI_TOKEN + METAAPI_ACCOUNT_ID set  -> real MT5 data via MetaApi.cloud
-  2. MT5_LOGIN set AND the native `MetaTrader5` package is importable
+  2. BRIDGE_SECRET set -> real MT5 data/orders through the QUANTIS Bridge
+     program running next to an MT5 terminal on a Windows PC/VPS
+     (see /bridge/README.md; works from Render, no MetaApi needed)
+  3. MT5_LOGIN set AND the native `MetaTrader5` package is importable
      -> native MT5 (Windows only)
-  3. Otherwise -> mock mode: deterministic simulated data.
+  4. Otherwise -> mock mode: deterministic simulated data.
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ import random
 import time
 from datetime import datetime, timedelta
 from typing import Optional
+
+from services.bridge_hub import hub as bridge_hub, BridgeOffline, BridgeError
 
 try:
     import MetaTrader5 as mt5_native  # type: ignore
@@ -39,9 +44,21 @@ TIMEFRAME_MAP_METAAPI = {
 
 
 class MT5Connector:
+    @property
+    def connected(self) -> bool:
+        # In bridge mode "connected" means the bridge is actually polling us.
+        if getattr(self, "mode", "mock") == "bridge":
+            return bridge_hub.is_online()
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool):
+        self._connected = value
+
     def __init__(self):
-        self.connected = False
+        self._connected = False
         self.mode = "mock"
+        self._cache: dict = {}
         self.server = "Mock"
 
         self.metaapi_token = os.getenv("METAAPI_TOKEN")
@@ -54,6 +71,8 @@ class MT5Connector:
 
         if self.metaapi_token and self.metaapi_account_id and METAAPI_SDK_AVAILABLE:
             self.mode = "metaapi"
+        elif os.getenv("BRIDGE_SECRET"):
+            self.mode = "bridge"
         elif self.mt5_login and NATIVE_MT5_AVAILABLE:
             self.mode = "native"
         else:
@@ -73,6 +92,12 @@ class MT5Connector:
                 self._metaapi_account = account
                 self.server = getattr(account, "server", "MetaApi")
                 self.connected = True
+                return True
+
+            if self.mode == "bridge":
+                # Nothing to connect to yet: the bridge connects to US.
+                self.server = "Bridge (waiting for MT5 bridge…)"
+                print("[mt5_connector] bridge mode — waiting for the QUANTIS Bridge to connect")
                 return True
 
             if self.mode == "native":
@@ -95,12 +120,71 @@ class MT5Connector:
             self.server = "MockBroker-Demo"
             return True
 
+    # ------------------------------------------------------------------
+    # Bridge mode helpers
+    # ------------------------------------------------------------------
+    _TTL = {"account": 2.0, "positions": 2.0, "history": 30.0, "rates": 15.0}
+
+    def _bridge_label(self):
+        info = bridge_hub.info or {}
+        if bridge_hub.is_online():
+            kind = info.get("account_type") or "MT5"
+            self.server = f"{info.get('server') or 'MT5'} ({kind})"
+        else:
+            self.server = "Bridge offline — start the MT5 bridge"
+
+    async def _bridge_cached(self, key, kind, op, args, default):
+        """Reads go through a short cache so the dashboard/scanner don't
+        hammer the bridge. If the bridge is offline we return safe empty
+        values (never mock data — mixing fake numbers into a live-looking
+        dashboard would be dangerous)."""
+        now = time.time()
+        hit = self._cache.get(key)
+        if hit and now - hit[0] < self._TTL[kind]:
+            return hit[1]
+        try:
+            data = await bridge_hub.call(op, args)
+        except (BridgeOffline, BridgeError) as e:
+            self._bridge_label()
+            if hit:                      # serve slightly stale rather than blank
+                return hit[1]
+            print(f"[mt5_connector] bridge {op} failed: {e}")
+            return default
+        self._cache[key] = (now, data)
+        self._bridge_label()
+        return data
+
+    async def _bridge_rates(self, symbol, timeframe, count):
+        key = ("rates", symbol, timeframe)
+        hit = self._cache.get(key)
+        now = time.time()
+        if hit and now - hit[0] < self._TTL["rates"] and len(hit[1]) >= count:
+            return hit[1][-count:]
+        try:
+            data = await bridge_hub.call("rates", {"symbol": symbol, "timeframe": timeframe, "count": count})
+        except (BridgeOffline, BridgeError) as e:
+            self._bridge_label()
+            if hit:
+                return hit[1][-count:]
+            print(f"[mt5_connector] bridge rates failed: {e}")
+            return []
+        self._cache[key] = (now, data)
+        return data
+
     async def shutdown(self):
         if self.mode == "native" and NATIVE_MT5_AVAILABLE:
             mt5_native.shutdown()
         self.connected = False
 
     async def get_account(self) -> dict:
+        if self.mode == "bridge":
+            data = await self._bridge_cached(
+                ("account",), "account", "account", {},
+                {"balance": 0, "equity": 0, "margin": 0, "free_margin": 0, "margin_level": 0,
+                 "currency": "USD", "leverage": 0, "server": "Bridge offline", "mock": False,
+                 "bridge_offline": True},
+            )
+            return data
         if self.mode == "metaapi":
             info = await self._metaapi_connection.get_account_information()
             return {
@@ -125,6 +209,8 @@ class MT5Connector:
         }
 
     async def get_positions(self) -> list[dict]:
+        if self.mode == "bridge":
+            return await self._bridge_cached(("positions",), "positions", "positions", {}, [])
         if self.mode == "metaapi":
             positions = await self._metaapi_connection.get_positions()
             return [{
@@ -150,6 +236,8 @@ class MT5Connector:
         ]
 
     async def get_history(self, days: int = 30) -> list[dict]:
+        if self.mode == "bridge":
+            return await self._bridge_cached(("history", days), "history", "history", {"days": days}, [])
         if self.mode == "metaapi":
             start_time = datetime.utcnow() - timedelta(days=days)
             deals = await self._metaapi_connection.get_deals_by_time_range(start_time, datetime.utcnow())
@@ -176,6 +264,8 @@ class MT5Connector:
         } for i in range(10)]
 
     async def get_rates(self, symbol: str, timeframe: str = "M15", count: int = 100) -> list[dict]:
+        if self.mode == "bridge":
+            return await self._bridge_rates(symbol, timeframe, count)
         if self.mode == "metaapi":
             tf = TIMEFRAME_MAP_METAAPI.get(timeframe, "15m")
             raw = await self._metaapi_account.get_historical_candles(symbol=symbol, timeframe=tf, limit=count)
@@ -226,6 +316,19 @@ class MT5Connector:
 
     async def open_trade(self, symbol: str, direction: str, volume: float,
                           sl: Optional[float] = None, tp: Optional[float] = None) -> dict:
+        if self.mode == "bridge":
+            # Orders are sent exactly once and never retried. If the answer is
+            # lost we say so plainly instead of guessing.
+            try:
+                res = await bridge_hub.call("open", {
+                    "symbol": symbol, "direction": direction, "volume": volume, "sl": sl, "tp": tp})
+                self._cache.pop(("positions",), None)
+                self._cache.pop(("account",), None)
+                return res
+            except BridgeOffline:
+                return {"success": False, "error": "MT5 bridge is offline — order NOT sent"}
+            except BridgeError as e:
+                return {"success": False, "error": f"{e}. Check MT5 to see whether the order went through."}
         if self.mode == "metaapi":
             try:
                 if direction == "BUY":
@@ -271,6 +374,16 @@ class MT5Connector:
         }
 
     async def close_trade(self, ticket) -> dict:
+        if self.mode == "bridge":
+            try:
+                res = await bridge_hub.call("close", {"ticket": int(ticket)})
+                self._cache.pop(("positions",), None)
+                self._cache.pop(("account",), None)
+                return res
+            except BridgeOffline:
+                return {"success": False, "error": "MT5 bridge is offline — close NOT sent"}
+            except BridgeError as e:
+                return {"success": False, "error": f"{e}. Check MT5 to see whether the position closed."}
         if self.mode == "metaapi":
             try:
                 await self._metaapi_connection.close_position(position_id=str(ticket))
