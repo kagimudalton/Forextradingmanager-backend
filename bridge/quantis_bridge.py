@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 # --------------------------------------------------------------------------
 # Config: environment variables, or a `.env` file next to this script
@@ -171,6 +171,14 @@ def op_rates(a):
             for r in rates]
 
 
+def op_symbol_specs(a):
+    info = ensure_symbol(to_broker(a["symbol"]))
+    tick_value = info.trade_tick_value_loss or info.trade_tick_value
+    return {"tick_size": info.trade_tick_size, "tick_value": tick_value,
+            "volume_min": info.volume_min, "volume_step": info.volume_step,
+            "volume_max": info.volume_max, "digits": info.digits}
+
+
 def _norm_volume(info, vol):
     step = info.volume_step or 0.01
     vol = round(round(vol / step) * step, 8)
@@ -250,7 +258,7 @@ def op_close(a):
 
 
 OPS = {"account": op_account, "positions": op_positions, "history": op_history,
-       "rates": op_rates, "open": op_open, "close": op_close, "ping": lambda a: {"pong": True}}
+       "rates": op_rates, "symbol_specs": op_symbol_specs, "open": op_open, "close": op_close, "ping": lambda a: {"pong": True}}
 
 
 def handle(cmd: dict) -> dict:

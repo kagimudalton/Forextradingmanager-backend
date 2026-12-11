@@ -69,10 +69,10 @@ async def _execute_trade(payload: TradeRequest, direction: str, user: dict):
 
     with get_db() as conn:
         conn.execute(
-            "INSERT INTO trades (user_id, symbol, type, volume, open_price, sl, tp, status, strategy) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)",
+            "INSERT INTO trades (user_id, symbol, type, volume, open_price, sl, tp, status, strategy, ticket) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
             (user["id"], payload.symbol, direction, payload.volume, result.get("price"),
-             payload.sl, payload.tp, payload.strategy),
+             payload.sl, payload.tp, payload.strategy, result.get("ticket")),
         )
     log_action(user["id"], f"TRADE_{direction}", f"{payload.symbol} vol={payload.volume}")
     await broadcast({"event": "trade_opened", "data": result})
@@ -83,22 +83,63 @@ class CloseRequest(BaseModel):
     ticket: int
 
 
+def _record_close(ticket: int, pos: dict | None):
+    """Mark the matching DB trade closed (by ticket, else symbol+direction)."""
+    profit = pos.get("profit") if pos else None
+    price = pos.get("current_price") if pos else None
+    with get_db() as conn:
+        row = conn.execute("SELECT id, user_id FROM trades WHERE status = 'OPEN' AND ticket = ?", (ticket,)).fetchone()
+        if not row and pos:
+            row = conn.execute(
+                "SELECT id, user_id FROM trades WHERE status = 'OPEN' AND symbol = ? AND type = ? "
+                "ORDER BY id DESC LIMIT 1", (pos["symbol"], pos["type"])).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE trades SET status = 'CLOSED', closed_at = datetime('now'), profit = ?, close_price = ? WHERE id = ?",
+                (profit, price, row["id"]),
+            )
+    return row
+
+
+async def _close_ticket(ticket: int, user, positions: list[dict]):
+    pos = next((p for p in positions if p["ticket"] == ticket), None)
+    result = await connector.close_trade(ticket)
+    if result.get("success"):
+        _record_close(ticket, pos)
+        log_action(user["id"], "TRADE_CLOSE", f"ticket={ticket}")
+    return result
+
+
 @router.post("/trade/close")
 async def trade_close(payload: CloseRequest, user=Depends(_auth)):
-    result = await connector.close_trade(payload.ticket)
+    try:
+        positions = await connector.get_positions()
+    except Exception:  # noqa: BLE001
+        positions = []
+    result = await _close_ticket(payload.ticket, user, positions)
     if not result.get("success"):
         raise HTTPException(400, f"Close failed: {result}")
-
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE trades SET status = 'CLOSED', closed_at = datetime('now') "
-            "WHERE user_id = ? AND id = (SELECT id FROM trades WHERE user_id = ? "
-            "AND status = 'OPEN' ORDER BY id DESC LIMIT 1)",
-            (user["id"], user["id"]),
-        )
-    log_action(user["id"], "TRADE_CLOSE", f"ticket={payload.ticket}")
     await broadcast({"event": "trade_closed", "data": result})
     return result
+
+
+@router.post("/trade/close-all")
+async def trade_close_all(user=Depends(_auth)):
+    """Close every open position on the connected MT5 account. Admin only,
+    because with a single connected account this affects everyone."""
+    if user["role"] != "ADMIN":
+        raise HTTPException(403, "Only an admin can close all positions")
+    positions = await connector.get_positions()
+    closed, failed = 0, []
+    for p in positions:
+        r = await _close_ticket(p["ticket"], user, positions)
+        if r.get("success"):
+            closed += 1
+        else:
+            failed.append({"ticket": p["ticket"], "error": r.get("error", "rejected")})
+    log_action(user["id"], "TRADE_CLOSE_ALL", f"closed={closed} failed={len(failed)}")
+    await broadcast({"event": "trade_closed", "data": {"closed": closed}})
+    return {"closed": closed, "failed": failed}
 
 
 @router.post("/bot/start")

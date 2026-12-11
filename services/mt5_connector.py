@@ -171,6 +171,38 @@ class MT5Connector:
         self._cache[key] = (now, data)
         return data
 
+    def data_available(self) -> bool:
+        """False when live data can't be trusted right now (bridge offline)."""
+        if self.mode == "bridge":
+            return bridge_hub.is_online()
+        return True
+
+    async def get_positions_strict(self) -> list[dict]:
+        """Like get_positions() but raises instead of returning an empty
+        list when the bridge can't answer. Used where 'no positions' would
+        otherwise be misread as 'everything closed'."""
+        if self.mode == "bridge":
+            data = await bridge_hub.call("positions", {})
+            self._cache[("positions",)] = (time.time(), data)
+            return data
+        return await self.get_positions()
+
+    async def get_symbol_specs(self, symbol: str):
+        """Contract specs used for risk-based lot sizing (bridge mode only).
+        Returns None when unavailable, so callers fall back."""
+        if self.mode != "bridge":
+            return None
+        key = ("specs", symbol)
+        hit = self._cache.get(key)
+        if hit and time.time() - hit[0] < 3600:
+            return hit[1]
+        try:
+            data = await bridge_hub.call("symbol_specs", {"symbol": symbol})
+        except (BridgeOffline, BridgeError):
+            return None
+        self._cache[key] = (time.time(), data)
+        return data
+
     async def shutdown(self):
         if self.mode == "native" and NATIVE_MT5_AVAILABLE:
             mt5_native.shutdown()

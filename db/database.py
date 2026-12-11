@@ -368,6 +368,7 @@ MIGRATIONS = [
     "ALTER TABLE trades ADD COLUMN strategy TEXT",
     "ALTER TABLE trades ADD COLUMN notes TEXT",
     "ALTER TABLE trades ADD COLUMN emotion TEXT",
+    "ALTER TABLE trades ADD COLUMN ticket INTEGER",
     "ALTER TABLE users ADD COLUMN email TEXT",
     "ALTER TABLE pending_signups ADD COLUMN pesapal_order_tracking_id TEXT",
 ]

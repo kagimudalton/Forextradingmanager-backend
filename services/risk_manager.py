@@ -16,6 +16,27 @@ def position_size(balance: float, risk_percent: float, stop_loss_pips: float,
     return round(max(lots, 0.01), 2)
 
 
+def position_size_from_stop(balance: float, risk_percent: float, entry: float, sl: float, specs: dict):
+    """Lots such that hitting the stop loses about `risk_percent` of balance,
+    using the broker's real contract specs. Returns (lots, actual_risk_amount)
+    or None if the specs are unusable."""
+    try:
+        tick_size = float(specs["tick_size"])
+        tick_value = float(specs["tick_value"])
+        vmin, vstep, vmax = float(specs["volume_min"]), float(specs["volume_step"]), float(specs["volume_max"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if tick_size <= 0 or tick_value <= 0 or vstep <= 0:
+        return None
+    loss_per_lot = abs(entry - sl) / tick_size * tick_value
+    if loss_per_lot <= 0:
+        return None
+    risk_amount = balance * (risk_percent / 100)
+    lots = int((risk_amount / loss_per_lot) / vstep) * vstep      # round DOWN to the step
+    lots = round(max(vmin, min(lots, vmax)), 8)
+    return lots, lots * loss_per_lot
+
+
 def calculate_stop_loss(entry_price: float, direction: str, atr_value: float, multiplier: float = 1.5) -> float:
     offset = atr_value * multiplier
     return round(entry_price - offset, 5) if direction == "BUY" else round(entry_price + offset, 5)
