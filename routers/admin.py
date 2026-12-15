@@ -101,7 +101,8 @@ def mt5_status(admin=Depends(_admin_only)):
 def list_pending_signups(admin=Depends(_admin_only)):
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, email, username, plan, status, created_at, paid_at, approved_at "
+            "SELECT id, email, username, plan, status, created_at, paid_at, approved_at, refund_status, "
+            "(pesapal_order_tracking_id IS NOT NULL AND pesapal_order_tracking_id != '') AS has_payment "
             "FROM pending_signups ORDER BY created_at DESC"
         ).fetchall()
     return [dict(r) for r in rows]
@@ -150,3 +151,34 @@ def reject_signup(signup_id: int, admin=Depends(_admin_only)):
         conn.execute("UPDATE pending_signups SET status = 'rejected' WHERE id = ?", (signup_id,))
     log_action(admin["id"], "SIGNUP_REJECTED", f"rejected '{row['username']}'")
     return {"ok": True}
+
+
+@router.post("/pending-signups/{signup_id}/refund")
+def refund_signup(signup_id: int, admin=Depends(_admin_only)):
+    """Refund a signup's payment in full via Pesapal, to the wallet it came
+    from. Allowed for signups that haven't been approved into an account."""
+    from services import pesapal  # local import: keeps admin routes loading even if Pesapal is unconfigured
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM pending_signups WHERE id = ?", (signup_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Signup request not found")
+    if row["status"] == "approved":
+        raise HTTPException(400, "This signup was already approved into an account — it can't be refunded from here")
+    if row["refund_status"]:
+        raise HTTPException(400, "A refund was already requested for this payment (Pesapal allows one per payment)")
+    tracking = row["pesapal_order_tracking_id"]
+    if not tracking:
+        raise HTTPException(400, "No Pesapal payment is attached to this signup")
+
+    try:
+        res = pesapal.request_refund(tracking, admin["username"], f"QUANTIS signup refund ({row['username']})")
+    except pesapal.PesapalError as e:
+        raise HTTPException(402, f"Refund not accepted: {e}")
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE pending_signups SET refund_status = 'requested', refunded_at = datetime('now'), "
+            "status = 'rejected' WHERE id = ?", (signup_id,))
+    log_action(admin["id"], "SIGNUP_REFUND",
+               f"refund of {res['amount']:.0f} requested for '{row['username']}' (code {res['confirmation_code']})")
+    return {"ok": True, "amount": res["amount"], "message": res["message"]}

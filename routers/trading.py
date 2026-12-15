@@ -8,6 +8,7 @@ from services.mt5_connector import connector
 from services import risk_manager
 from db.database import get_db, log_action
 from ws_manager import broadcast
+from services import bot_engine
 
 router = APIRouter(tags=["trading"])
 
@@ -151,12 +152,16 @@ async def bot_start(user=Depends(_auth)):
             (user["id"],),
         )
     log_action(user["id"], "BOT_START")
+    bot_engine.emit(user["id"], "info", "Bot started — scanning every 45 seconds")
     await broadcast({"event": "bot_status", "data": {"running": True}})
     return {"running": True}
 
 
 @router.post("/bot/stop")
-async def bot_stop(user=Depends(_auth)):
+async def bot_stop(close_trades: bool = True, user=Depends(_auth)):
+    """Stop the bot, and (by default) close every trade the bot opened for
+    this user. Manual trades are left alone."""
+    # Stop first, so nothing new opens while we are closing.
     with get_db() as conn:
         conn.execute(
             "INSERT INTO bot_status (user_id, running, updated_at) VALUES (?, 0, datetime('now')) "
@@ -164,8 +169,19 @@ async def bot_stop(user=Depends(_auth)):
             (user["id"],),
         )
     log_action(user["id"], "BOT_STOP")
+    bot_engine.emit(user["id"], "info", "Bot stopped" + (" — closing its open trades" if close_trades else ""))
     await broadcast({"event": "bot_status", "data": {"running": False}})
-    return {"running": False}
+
+    result = {"closed": 0, "already_closed": 0, "pnl": 0.0, "failed": []}
+    if close_trades:
+        result = await bot_engine.close_bot_trades(user["id"], "bot stopped")
+    return {"running": False, **result}
+
+
+@router.get("/bot/live")
+async def bot_live(user=Depends(_auth)):
+    """Everything the dashboard's Live Bot window needs, for THIS user only."""
+    return await bot_engine.live_snapshot(user["id"])
 
 
 @router.get("/bot/status")

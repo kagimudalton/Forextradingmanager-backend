@@ -169,7 +169,7 @@ def submit_order(order_id: str, plan: str, email: str, username: str, phone_numb
 
     result = _request("POST", "/api/Transactions/SubmitOrderRequest", payload, auth_token=token)
 
-    if result.get("error"):
+    if _has_error(result):
         raise PesapalError(f"SubmitOrderRequest failed: {result}")
     redirect_url = result.get("redirect_url")
     order_tracking_id = result.get("order_tracking_id")
@@ -177,6 +177,17 @@ def submit_order(order_id: str, plan: str, email: str, username: str, phone_numb
         raise PesapalError(f"Unexpected SubmitOrderRequest response: {result}")
 
     return {"order_tracking_id": order_tracking_id, "redirect_url": redirect_url, "merchant_reference": order_id}
+
+
+def _has_error(result: dict) -> bool:
+    """Pesapal always includes an `error` object; on success all its fields
+    are None. Only treat it as an error if it actually carries something."""
+    err = result.get("error")
+    if not err:
+        return False
+    if isinstance(err, dict):
+        return any(v for v in err.values())
+    return True
 
 
 def get_transaction_status(order_tracking_id: str) -> dict:
@@ -189,7 +200,7 @@ def get_transaction_status(order_tracking_id: str) -> dict:
         auth_token=token,
     )
 
-    if result.get("error"):
+    if _has_error(result):
         raise PesapalError(f"GetTransactionStatus failed: {result}")
 
     status_desc = (result.get("payment_status_description") or "").upper()
@@ -197,3 +208,28 @@ def get_transaction_status(order_tracking_id: str) -> dict:
         raise PesapalError(f"Transaction not completed (status: {status_desc or 'UNKNOWN'})")
 
     return result
+
+
+def request_refund(order_tracking_id: str, username: str, remarks: str) -> dict:
+    """Ask Pesapal to refund a COMPLETED payment in full to the wallet/card it
+    came from. Re-verifies the payment with Pesapal first, so the
+    confirmation code and amount always come from Pesapal, never the browser.
+    Mobile money can only be refunded in full, and each payment only once.
+    Pesapal still needs the merchant to approve the request on their side."""
+    verified = get_transaction_status(order_tracking_id)  # raises unless COMPLETED
+    code = verified.get("confirmation_code")
+    amount = verified.get("amount")
+    if not code or not amount:
+        raise PesapalError(f"Pesapal did not return a confirmation code/amount: {verified}")
+
+    token = _get_token()
+    result = _request("POST", "/api/Transactions/RefundRequest", {
+        "confirmation_code": code,
+        "amount": float(amount),
+        "username": username,
+        "remarks": remarks[:100],
+    }, auth_token=token)
+
+    if _has_error(result) or str(result.get("status", "200")) not in ("200", "OK"):
+        raise PesapalError(f"Refund rejected by Pesapal: {result.get('message') or result}")
+    return {"confirmation_code": code, "amount": float(amount), "message": result.get("message", "")}

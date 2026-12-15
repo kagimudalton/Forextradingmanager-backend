@@ -371,6 +371,8 @@ MIGRATIONS = [
     "ALTER TABLE trades ADD COLUMN ticket INTEGER",
     "ALTER TABLE users ADD COLUMN email TEXT",
     "ALTER TABLE pending_signups ADD COLUMN pesapal_order_tracking_id TEXT",
+    "ALTER TABLE pending_signups ADD COLUMN refund_status TEXT",
+    "ALTER TABLE pending_signups ADD COLUMN refunded_at TEXT",
 ]
 
 
