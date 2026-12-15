@@ -27,7 +27,7 @@ from pydantic import BaseModel, EmailStr
 
 from db.database import get_db, log_action
 from services.security import hash_password
-from services import pesapal
+from services import pesapal, notify
 
 router = APIRouter(tags=["signup"])
 
@@ -36,7 +36,7 @@ router = APIRouter(tags=["signup"])
 def get_plans():
     """Public — lets the signup page show the real prices instead of
     hardcoding them, so they can never drift from what is actually charged."""
-    return {"currency": pesapal.CURRENCY, "plans": pesapal.PLAN_AMOUNTS}
+    return {"currency": pesapal.CURRENCY, "plans": pesapal.PLAN_AMOUNTS, "email_notifications": notify.enabled()}
 
 
 class SignupRequest(BaseModel):
@@ -131,4 +131,5 @@ def confirm_signup(payload: ConfirmRequest):
         None, "SIGNUP_PAID",
         f"'{row['username']}' ({row['email']}) paid for {row['plan']} plan — awaiting admin approval",
     )
+    notify.payment_received(row["email"], row["username"])
     return {"status": "paid"}

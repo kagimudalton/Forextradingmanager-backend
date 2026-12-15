@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Cookie, Depends, HTTPException
 from pydantic import BaseModel
 
+from services import notify
 from services.security import get_current_user, hash_password
 from services.mt5_connector import connector
 from db.database import get_db, log_action
@@ -139,6 +140,7 @@ def approve_signup(signup_id: int, admin=Depends(_admin_only)):
         )
 
     log_action(admin["id"], "SIGNUP_APPROVED", f"approved '{row['username']}' ({row['plan']} plan)")
+    notify.account_approved(row["email"], row["username"])
     return {"ok": True, "user_id": new_user_id}
 
 
@@ -181,4 +183,5 @@ def refund_signup(signup_id: int, admin=Depends(_admin_only)):
             "status = 'rejected' WHERE id = ?", (signup_id,))
     log_action(admin["id"], "SIGNUP_REFUND",
                f"refund of {res['amount']:.0f} requested for '{row['username']}' (code {res['confirmation_code']})")
+    notify.refund_requested(row["email"], row["username"], res["amount"])
     return {"ok": True, "amount": res["amount"], "message": res["message"]}

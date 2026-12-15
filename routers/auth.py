@@ -28,7 +28,24 @@ def login(payload: LoginRequest, response: Response):
                 "SELECT status, current_period_end FROM subscriptions WHERE user_id = ?", (row["id"],)
             ).fetchone()
 
-    if not row or not verify_password(payload.password, row["password_hash"]):
+    if not row:
+        # No account yet — maybe they paid and are waiting for approval. Only
+        # reveal that if they supplied the right password for that signup.
+        with get_db() as conn:
+            su = conn.execute(
+                "SELECT password_hash, status, refund_status FROM pending_signups WHERE username = ? "
+                "ORDER BY id DESC LIMIT 1", (payload.username,)).fetchone()
+        if su and verify_password(payload.password, su["password_hash"]):
+            if su["refund_status"]:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "Your payment is being refunded and this signup was cancelled.")
+            if su["status"] == "paid":
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "Payment received. Your account is waiting for admin approval — you'll be able to sign in once it's approved.")
+            if su["status"] == "pending":
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "Your payment hasn't been completed yet. Finish paying on the signup page, or sign up again.")
+            if su["status"] == "rejected":
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "This signup was not approved. Contact your administrator.")
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid username or password")
+    if not verify_password(payload.password, row["password_hash"]):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid username or password")
     if not row["is_active"]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This account has been disabled")
