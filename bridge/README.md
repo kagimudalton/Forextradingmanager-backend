@@ -51,3 +51,10 @@ Keep the PC on, awake (Power settings: never sleep) and online, with MT5 open.
   to the full path of terminal64.exe.
 - Dashboard shows "Bridge offline": the script isn't running or the PC is asleep.
 - First scanner load can take ~10 s (many symbols); later loads use a short cache.
+
+
+## Linking a new PC (fast way)
+
+1. On the website: **Admin Panel > System Status > Get pairing code** (a code like `WV23-YSXZ`, valid 10 minutes, works once).
+2. On the Windows PC: double-click **Install QUANTIS Bridge.bat** and type the code when asked.
+3. That's it. It finds MT5, saves the settings, and puts **Start QUANTIS Bridge** on the desktop. The bridge also starts by itself when Windows starts.
