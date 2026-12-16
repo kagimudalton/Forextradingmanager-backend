@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 # --------------------------------------------------------------------------
 # Config: environment variables, or a `.env` file next to this script
@@ -141,8 +141,20 @@ def op_positions(_a):
     for p in (mt5.positions_get() or []):
         out.append({"ticket": p.ticket, "symbol": from_broker(p.symbol),
                     "type": "BUY" if p.type == 0 else "SELL", "volume": p.volume,
-                    "open_price": p.price_open, "current_price": p.price_current, "profit": p.profit})
+                    "open_price": p.price_open, "current_price": p.price_current, "profit": p.profit,
+                    "sl": p.sl, "tp": p.tp, "swap": p.swap, "opened_ts": int(p.time)})
     return out
+
+
+def _deal_reason(d):
+    r = getattr(d, "reason", None)
+    if r == getattr(mt5, "DEAL_REASON_SL", -1):
+        return "SL"
+    if r == getattr(mt5, "DEAL_REASON_TP", -1):
+        return "TP"
+    if r in (getattr(mt5, "DEAL_REASON_CLIENT", -2), getattr(mt5, "DEAL_REASON_MOBILE", -3), getattr(mt5, "DEAL_REASON_WEB", -4)):
+        return "MANUAL"
+    return "OTHER"
 
 
 def op_history(a):
@@ -156,6 +168,7 @@ def op_history(a):
         out.append({"ticket": d.ticket, "symbol": from_broker(d.symbol),
                     "type": "SELL" if d.type == 0 else "BUY", "volume": d.volume,
                     "profit": d.profit + d.commission + d.swap,
+                    "position": d.position_id, "price": d.price, "reason": _deal_reason(d),
                     "closed_at": datetime.fromtimestamp(d.time).isoformat()})
     return out
 
@@ -257,8 +270,34 @@ def op_close(a):
     return out
 
 
+def op_modify(a):
+    """Move the stop-loss and/or take-profit of an open position."""
+    ok, why = trading_allowed()
+    if not ok:
+        return {"success": False, "error": why}
+    ticket = int(a["ticket"])
+    pos = mt5.positions_get(ticket=ticket)
+    if not pos:
+        return {"success": False, "error": "Position not found (already closed?)"}
+    p = pos[0]
+    info = ensure_symbol(p.symbol)
+    sl = float(a["sl"]) if a.get("sl") not in (None, "") else p.sl
+    tp = float(a["tp"]) if a.get("tp") not in (None, "") else p.tp
+    sl, tp = round(sl, info.digits), round(tp, info.digits)
+    req = {"action": mt5.TRADE_ACTION_SLTP, "symbol": p.symbol, "position": ticket,
+           "sl": sl, "tp": tp, "magic": MAGIC}
+    res = mt5.order_send(req)
+    if res is None:
+        return {"success": False, "error": f"order_send failed: {mt5.last_error()}"}
+    done = res.retcode == mt5.TRADE_RETCODE_DONE
+    out = {"success": done, "ticket": ticket, "sl": sl, "tp": tp, "retcode": res.retcode}
+    if not done:
+        out["error"] = f"MT5 rejected the change: {res.comment} (code {res.retcode})"
+    return out
+
+
 OPS = {"account": op_account, "positions": op_positions, "history": op_history,
-       "rates": op_rates, "symbol_specs": op_symbol_specs, "open": op_open, "close": op_close, "ping": lambda a: {"pong": True}}
+       "rates": op_rates, "symbol_specs": op_symbol_specs, "open": op_open, "close": op_close, "modify": op_modify, "ping": lambda a: {"pong": True}}
 
 
 def handle(cmd: dict) -> dict:
@@ -266,7 +305,7 @@ def handle(cmd: dict) -> dict:
     cid = cmd.get("id")
     op = cmd.get("op")
     try:
-        if op in ("open", "close") and cmd.get("ttl", 1) <= 0:
+        if op in ("open", "close", "modify") and cmd.get("ttl", 1) <= 0:
             return {"id": cid, "ok": False, "error": "Command expired before it could run — NOT executed"}
         fn = OPS.get(op)
         if fn is None:

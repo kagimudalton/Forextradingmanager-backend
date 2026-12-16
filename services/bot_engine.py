@@ -1,27 +1,69 @@
 """
 bot_engine.py — the automation behind "Start Auto Mode"/"Stop Bot".
+
+Each cycle (every 45s) the bot:
+  1. MANAGES what is already open — records trades the broker closed (with
+     their real profit), moves stops to break-even / trails them, and closes
+     trades that are stale, too old, or heading into the weekend.
+  2. Reads the market with strategy.py (H1 trend + M15 regime + setups + key
+     levels) and, per user, passes every candidate through the safety gates
+     (session, news, daily loss, loss-streak pause, symbol cooldown, trade
+     limits, correlation, performance memory) before sizing and placing it
+     with a structure-based stop and a reward:risk-based target.
+
+Every knob lives in bot_config.py and can be changed per user from the
+dashboard. Nothing here is a promise of profit; the gates exist to keep losses
+small and to stop the bot digging a hole on a bad day.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from db.database import get_db, log_action
-from services import market_analyzer as ma
-from services import risk_manager
+from services import bot_config, risk_manager, strategy
 from services.mt5_connector import connector
 import ws_manager
 
-CONFIDENCE_THRESHOLD = 75
 CHECK_INTERVAL_SECONDS = 45
+CONFIDENCE_THRESHOLD = bot_config.DEFAULTS["min_confidence"]      # kept for compatibility; per-user value is in cfg
 # Hard ceiling on the bot's lot size per order, whatever the risk maths says.
 BOT_MAX_LOT = float(os.getenv("BOT_MAX_LOT", "0.10"))
-# Bot trades are closed after this many hours if neither SL nor TP was hit.
-BOT_MAX_HOURS = float(os.getenv("BOT_MAX_HOURS", "8"))
-BOT_STRATEGY = "Auto Mode (AI signal)"
+BOT_MAX_HOURS = float(os.getenv("BOT_MAX_HOURS", str(bot_config.DEFAULTS["max_hours"])))  # compatibility
+BOT_STRATEGY = "Auto Mode (AI signal)"                  # what trades were labelled before the Adaptive engine
+BOT_PREFIX = strategy.STRATEGY_NAME                    # "QUANTIS Adaptive"
+BOT_SQL = f"(strategy = '{BOT_STRATEGY}' OR strategy LIKE '{BOT_PREFIX}%')"
+WATCHLIST = strategy.WATCHLIST
+
+# Instruments that share the same risk driver — never hold two the same way.
+CORRELATED = [{"EURUSD", "GBPUSD"}, {"XAUUSD", "EURUSD"}, {"NAS100", "BTCUSD"}]
+
+
+def is_bot_trade(t) -> bool:
+    s = t["strategy"] or ""
+    return s == BOT_STRATEGY or s.startswith(BOT_PREFIX)
+
+
+def _meta(t) -> dict:
+    try:
+        return json.loads(t["meta"]) if t["meta"] else {}
+    except (ValueError, TypeError, KeyError, IndexError):
+        return {}
+
+
+def _set_meta(trade_id: int, **updates):
+    with get_db() as conn:
+        row = conn.execute("SELECT meta FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        try:
+            cur = json.loads(row["meta"]) if row and row["meta"] else {}
+        except ValueError:
+            cur = {}
+        cur.update(updates)
+        conn.execute("UPDATE trades SET meta = ? WHERE id = ?", (json.dumps(cur), trade_id))
 
 
 # ---------------------------------------------------------------------------
@@ -32,7 +74,10 @@ BOT_STRATEGY = "Auto Mode (AI signal)"
 # ---------------------------------------------------------------------------
 _EVENTS: dict[int, deque] = {}
 _LAST_EMIT: dict[tuple, float] = {}
-CYCLE: dict = {"last_at": None, "next_at": None, "scanned": 0, "best": None, "state": "idle", "note": ""}
+CYCLE: dict = {"last_at": None, "next_at": None, "scanned": 0, "best": None, "signals": [],
+               "state": "idle", "note": ""}
+_NEWS_CACHE: dict = {"at": 0.0, "events": []}
+_WARNED: set = set()
 
 
 def emit(user_id: int, level: str, text: str, key: str | None = None, min_gap: float = 0):
@@ -53,7 +98,8 @@ def recent_events(user_id: int, limit: int = 40) -> list[dict]:
         return events
     # After a server restart the buffer is empty: rebuild from the saved log.
     level_of = {"BOT_AUTO_TRADE": "trade", "BOT_AUTO_CLOSE": "trade", "BOT_STOP": "info", "BOT_START": "info",
-                "BOT_SKIPPED": "warn", "BOT_ORDER_FAILED": "error", "BOT_CLOSE_FAILED": "error", "TRADE_SYNC_CLOSED": "info"}
+                "BOT_SKIPPED": "warn", "BOT_ORDER_FAILED": "error", "BOT_CLOSE_FAILED": "error",
+                "TRADE_SYNC_CLOSED": "info", "BOT_BREAKEVEN": "trade", "BOT_TRAIL": "trade"}
     with get_db() as conn:
         rows = conn.execute(
             "SELECT action, detail, timestamp FROM logs WHERE user_id = ? AND action LIKE 'BOT_%' "
@@ -79,6 +125,9 @@ async def bot_loop():
             print(f"[bot_engine] cycle error: {e}")
 
 
+# ---------------------------------------------------------------------------
+# Time / session / news filters
+# ---------------------------------------------------------------------------
 def in_weekend_window(now: datetime | None = None) -> bool:
     """Friday 19:00 UTC through Sunday 22:00 UTC — markets close/thin out and
     gaps are common, so the bot neither opens nor holds trades then."""
@@ -87,6 +136,52 @@ def in_weekend_window(now: datetime | None = None) -> bool:
     return (wd == 4 and h >= 19) or wd == 5 or (wd == 6 and h < 22)
 
 
+def in_session(symbol: str, now: datetime | None = None) -> bool:
+    """London + New York hours (07:00–20:00 UTC) when liquidity is best and
+    spreads are tight. Crypto trades around the clock."""
+    if symbol.upper().startswith("BTC"):
+        return True
+    now = now or datetime.utcnow()
+    return 7 <= now.hour < 20
+
+
+def _currencies(symbol: str) -> set[str]:
+    s = symbol.upper()
+    if s.startswith("XAU") or s.startswith("NAS") or s.startswith("BTC") or s.startswith("US"):
+        return {"USD"}
+    return {s[:3], s[3:6]} if len(s) >= 6 else {"USD"}
+
+
+async def _news_block(symbol: str, now: datetime | None = None) -> str | None:
+    """Reason string if a high-impact event for this symbol's currencies is
+    within ±30 minutes. Only active with a real calendar (FINNHUB_API_KEY) —
+    the built-in sample events are fake and are never acted on."""
+    if not os.getenv("FINNHUB_API_KEY"):
+        return None
+    from services import economic_calendar
+    now = now or datetime.utcnow()
+    if time.time() - _NEWS_CACHE["at"] > 600:
+        try:
+            _NEWS_CACHE["events"] = await asyncio.to_thread(economic_calendar.get_upcoming_events, 1)
+            _NEWS_CACHE["at"] = time.time()
+        except Exception:  # noqa: BLE001
+            return None
+    cur = _currencies(symbol)
+    for e in _NEWS_CACHE["events"]:
+        if e.get("impact") != "high" or e.get("country") not in cur:
+            continue
+        try:
+            t = datetime.strptime(e["time"][:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            continue
+        if abs((t - now).total_seconds()) <= 1800:
+            return f"{e.get('country')} {e.get('event')} at {t:%H:%M} UTC"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Matching DB trades to broker positions / history
+# ---------------------------------------------------------------------------
 def _match_position(trade, positions):
     """Find the broker position for a DB trade: by ticket when we stored one,
     otherwise by symbol + direction + volume (older rows)."""
@@ -96,12 +191,177 @@ def _match_position(trade, positions):
                  and p["type"] == trade["type"] and abs(p["volume"] - trade["volume"]) < 1e-9), None)
 
 
+def _risk_dist(t, pos=None) -> float:
+    m = _meta(t)
+    if m.get("risk_dist"):
+        return float(m["risk_dist"])
+    if t["sl"] and t["open_price"]:
+        return abs(t["open_price"] - t["sl"])
+    return 0.0
+
+
+def _r_now(t, price, pos=None) -> float | None:
+    rd = _risk_dist(t, pos)
+    if not rd or price is None or not t["open_price"]:
+        return None
+    sign = 1 if t["type"] == "BUY" else -1
+    return round((price - t["open_price"]) * sign / rd, 2)
+
+
+async def _history_result(ticket) -> dict | None:
+    """Realised result of a closed position from the broker's deal history."""
+    if not ticket:
+        return None
+    try:
+        hist = await connector.get_history(3)
+    except Exception:  # noqa: BLE001
+        return None
+    deals = [h for h in hist if h.get("position") == ticket]
+    if not deals:
+        return None
+    return {"profit": round(sum(h.get("profit") or 0 for h in deals), 2),
+            "price": deals[-1].get("price"), "reason": deals[-1].get("reason")}
+
+
+async def _finalize_closed(t):
+    """The broker no longer has this trade: store how it ended."""
+    res = await _history_result(t["ticket"])
+    with get_db() as conn:
+        if res:
+            conn.execute("UPDATE trades SET status = 'CLOSED', closed_at = datetime('now'), profit = ?, close_price = ? WHERE id = ?",
+                         (res["profit"], res["price"], t["id"]))
+        else:
+            conn.execute("UPDATE trades SET status = 'CLOSED', closed_at = datetime('now') WHERE id = ?", (t["id"],))
+    extra = {}
+    if res:
+        extra["exit_reason"] = res.get("reason") or "OTHER"
+        r = _r_now(t, res["price"])
+        if r is not None:
+            extra["r_multiple"] = r
+    if extra:
+        _set_meta(t["id"], **extra)
+    why = {"SL": "stop-loss hit", "TP": "take-profit hit", "MANUAL": "closed in MT5"}.get((res or {}).get("reason"), "closed at the broker")
+    pl = f" · P/L {res['profit']:+.2f}" if res else ""
+    log_action(t["user_id"], "TRADE_SYNC_CLOSED", f"{t['symbol']} {why}{pl}")
+    emit(t["user_id"], "trade" if res else "info", f"{t['symbol']} {t['type']} closed — {why}{pl}")
+
+
+async def _backfill_profits():
+    """Fill in profit for trades closed earlier whose history wasn't available yet."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM trades WHERE status = 'CLOSED' AND profit IS NULL AND ticket IS NOT NULL "
+            "AND closed_at >= datetime('now', '-3 days') ORDER BY id DESC LIMIT 20").fetchall()
+    for t in rows:
+        res = await _history_result(t["ticket"])
+        if res:
+            with get_db() as conn:
+                conn.execute("UPDATE trades SET profit = ?, close_price = COALESCE(close_price, ?) WHERE id = ?",
+                             (res["profit"], res["price"], t["id"]))
+            extra = {"exit_reason": res.get("reason") or "OTHER"}
+            r = _r_now(t, res["price"])
+            if r is not None:
+                extra["r_multiple"] = r
+            _set_meta(t["id"], **extra)
+
+
+# ---------------------------------------------------------------------------
+# Managing open trades
+# ---------------------------------------------------------------------------
+async def _close_bot_position(t, pos, reason: str, cfg=None) -> bool:
+    res = await connector.close_trade(pos["ticket"])
+    if res.get("success"):
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE trades SET status = 'CLOSED', closed_at = datetime('now'), profit = ?, close_price = ? WHERE id = ?",
+                (pos.get("profit"), pos.get("current_price"), t["id"]))
+        r = _r_now(t, pos.get("current_price"))
+        _set_meta(t["id"], exit_reason=reason, **({"r_multiple": r} if r is not None else {}))
+        log_action(t["user_id"], "BOT_AUTO_CLOSE", f"{t['symbol']} {reason} profit={pos.get('profit')}")
+        emit(t["user_id"], "trade", f"Closed {t['symbol']} {t['type']} — {reason} · P/L {pos.get('profit', 0):+.2f}")
+        await ws_manager.broadcast({"event": "trade_closed", "data": {"ticket": pos["ticket"], "reason": reason}})
+        return True
+    log_action(t["user_id"], "BOT_CLOSE_FAILED", f"{t['symbol']}: {res.get('error', 'rejected')}")
+    emit(t["user_id"], "error", f"Could not close {t['symbol']}: {res.get('error', 'rejected')}", key=f"closefail:{t['id']}", min_gap=300)
+    return False
+
+
+async def _move_stop(t, pos, new_sl: float, label: str, **meta_updates) -> bool:
+    """Ask MT5 to move the stop. Failures are remembered so we don't hammer the broker."""
+    m = _meta(t)
+    if time.time() - m.get("mod_fail_at", 0) < 300:
+        return False
+    res = await connector.modify_trade(pos["ticket"], sl=new_sl, tp=None)
+    if res.get("success"):
+        with get_db() as conn:
+            conn.execute("UPDATE trades SET sl = ? WHERE id = ?", (new_sl, t["id"]))
+        _set_meta(t["id"], **meta_updates)
+        log_action(t["user_id"], "BOT_BREAKEVEN" if label.startswith("break") else "BOT_TRAIL", f"{t['symbol']} stop → {new_sl}")
+        emit(t["user_id"], "trade", f"{t['symbol']}: stop moved to {new_sl} ({label})")
+        return True
+    if res.get("needs_bridge_update"):
+        if "bridge-old" not in _WARNED:
+            _WARNED.add("bridge-old")
+        emit(t["user_id"], "warn", "Your MT5 bridge is out of date — it can't move stops yet. Update it (v1.2) to enable break-even and trailing.",
+             key="bridge-old", min_gap=3600)
+    else:
+        _set_meta(t["id"], mod_fail_at=time.time())
+        emit(t["user_id"], "warn", f"{t['symbol']}: MT5 refused the stop change ({res.get('error', 'rejected')})", key=f"modfail:{t['id']}", min_gap=900)
+    return False
+
+
+async def _manage_one(t, pos, cfg: dict, weekend: bool, now: datetime):
+    try:
+        age_h = (now - datetime.strptime(t["opened_at"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
+    except (ValueError, TypeError):
+        age_h = 0
+    price = pos.get("current_price")
+    r_now = _r_now(t, price, pos)
+
+    # --- exits ---------------------------------------------------------
+    if weekend:
+        return await _close_bot_position(t, pos, "weekend close")
+    if age_h >= cfg["max_hours"]:
+        return await _close_bot_position(t, pos, f"held {age_h:.1f}h (limit {cfg['max_hours']:g}h)")
+    if age_h >= cfg["stale_hours"] and r_now is not None and r_now < 0.3:
+        return await _close_bot_position(t, pos, f"stale: {age_h:.1f}h without progress ({r_now:+.1f}R)")
+
+    if r_now is None or price is None:
+        return
+    m = _meta(t)
+    cur_sl = pos.get("sl") or t["sl"]
+    entry = t["open_price"]
+    sign = 1 if t["type"] == "BUY" else -1
+    rd = _risk_dist(t, pos)
+
+    # --- break-even ----------------------------------------------------
+    if cfg["breakeven"] and not m.get("be_done") and r_now >= cfg["breakeven_at_r"]:
+        be = round(entry + sign * 0.1 * rd, 5)           # lock a sliver of profit, not just zero
+        improves = cur_sl is None or (be > cur_sl if sign == 1 else be < cur_sl)
+        valid = (be < price) if sign == 1 else (be > price)
+        if improves and valid:
+            await _move_stop(t, pos, be, "break-even", be_done=True)
+            return
+        elif not improves:
+            _set_meta(t["id"], be_done=True)
+
+    # --- trailing ------------------------------------------------------
+    if cfg["trailing"] and r_now >= cfg["trail_start_r"]:
+        candles = await connector.get_rates(t["symbol"], timeframe="M15", count=40)
+        a = strategy.atr(candles) if candles else 0
+        if a:
+            cand = round(price - sign * cfg["trail_atr_mult"] * a, 5)
+            floor = round(entry + sign * 0.1 * rd, 5)
+            cand = max(cand, floor) if sign == 1 else min(cand, floor)
+            better = cur_sl is None or (cand > cur_sl + 0.15 * a if sign == 1 else cand < cur_sl - 0.15 * a)
+            valid = (cand < price) if sign == 1 else (cand > price)
+            if better and valid:
+                await _move_stop(t, pos, cand, "trailing", trailing=True)
+
+
 async def _manage_open_trades():
-    """Housekeeping every cycle:
-      1. Mark DB trades CLOSED when the broker already closed them (SL/TP hit
-         or closed by hand in MT5), so they don't block new entries forever.
-      2. Close bot trades that outlived BOT_MAX_HOURS or reached the weekend.
-    Skipped in mock mode and whenever live data can't be trusted."""
+    """Housekeeping every cycle. Skipped in mock mode and whenever live data
+    can't be trusted."""
     if connector.mode == "mock" or not connector.data_available():
         return
     try:
@@ -115,43 +375,128 @@ async def _manage_open_trades():
 
     weekend = in_weekend_window()
     now = datetime.utcnow()
+    cfgs: dict[int, dict] = {}
     for t in open_trades:
         pos = _match_position(t, positions)
         if pos is None:
-            with get_db() as conn:
-                conn.execute("UPDATE trades SET status = 'CLOSED', closed_at = datetime('now') WHERE id = ?", (t["id"],))
-            log_action(t["user_id"], "TRADE_SYNC_CLOSED", f"{t['symbol']} no longer open at broker")
-            emit(t["user_id"], "info", f"{t['symbol']} {t['type']} is no longer open at the broker (stop-loss/take-profit hit, or closed in MT5)")
+            await _finalize_closed(t)
             continue
-
-        if t["strategy"] != BOT_STRATEGY:
+        if not is_bot_trade(t):
             continue
+        cfg = cfgs.setdefault(t["user_id"], bot_config.load(t["user_id"]))
         try:
-            age_h = (now - datetime.strptime(t["opened_at"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
-        except (ValueError, TypeError):
-            age_h = 0
-        reason = None
-        if age_h >= BOT_MAX_HOURS:
-            reason = f"held {age_h:.1f}h (limit {BOT_MAX_HOURS:g}h)"
-        elif weekend:
-            reason = "weekend close"
-        if not reason:
-            continue
-        res = await connector.close_trade(pos["ticket"])
-        if res.get("success"):
-            with get_db() as conn:
-                conn.execute(
-                    "UPDATE trades SET status = 'CLOSED', closed_at = datetime('now'), profit = ?, close_price = ? WHERE id = ?",
-                    (pos.get("profit"), pos.get("current_price"), t["id"]),
-                )
-            log_action(t["user_id"], "BOT_AUTO_CLOSE", f"{t['symbol']} {reason} profit={pos.get('profit')}")
-            emit(t["user_id"], "trade", f"Closed {t['symbol']} {t['type']} — {reason} · P/L {pos.get('profit', 0):+.2f}")
-            await ws_manager.broadcast({"event": "trade_closed", "data": {"ticket": pos["ticket"], "reason": reason}})
+            await _manage_one(t, pos, cfg, weekend, now)
+        except Exception as e:  # noqa: BLE001 — one bad trade must not stop the rest
+            print(f"[bot_engine] manage {t['symbol']} failed: {e}")
+    await _backfill_profits()
+
+
+# ---------------------------------------------------------------------------
+# Risk gates
+# ---------------------------------------------------------------------------
+def _day_stats(user_id: int) -> dict:
+    with get_db() as conn:
+        closed = conn.execute(
+            f"SELECT symbol, profit, closed_at FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} "
+            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 25", (user_id,)).fetchall()
+        today = conn.execute(
+            f"SELECT COUNT(*) c FROM trades WHERE user_id = ? AND {BOT_SQL} AND date(opened_at) = date('now')", (user_id,)).fetchone()["c"]
+        pnl_today = conn.execute(
+            f"SELECT COALESCE(SUM(profit), 0) s, COALESCE(SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END), 0) l "
+            f"FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} AND date(closed_at) = date('now') AND profit IS NOT NULL",
+            (user_id,)).fetchone()
+    streak = 0
+    for r in closed:
+        if r["profit"] < 0:
+            streak += 1
         else:
-            log_action(t["user_id"], "BOT_CLOSE_FAILED", f"{t['symbol']}: {res.get('error', 'rejected')}")
-            emit(t["user_id"], "error", f"Could not close {t['symbol']}: {res.get('error', 'rejected')}")
+            break
+    last_close = None
+    if closed:
+        try:
+            last_close = datetime.strptime(closed[0]["closed_at"], "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            pass
+    return {"closed": [dict(r) for r in closed], "streak": streak, "last_close": last_close,
+            "opened_today": today, "pnl_closed_today": float(pnl_today["s"]), "losses_today": int(pnl_today["l"])}
 
 
+async def _risk_state(user_id: int, cfg: dict, symbol: str | None = None, account: dict | None = None) -> dict:
+    """Everything the safety net needs, as one dict: {ok, why, risk_mult, ...}."""
+    st = _day_stats(user_id)
+    account = account or await connector.get_account()
+    balance = account.get("balance") or 0
+    floating = (account.get("equity", balance) - balance) if balance else 0
+    day_pnl = st["pnl_closed_today"] + floating
+    limit_amt = balance * cfg["daily_loss_pct"] / 100 if balance else 0
+    out = {"ok": True, "why": None, "risk_mult": 1.0, "day_pnl": round(day_pnl, 2), "limit_amount": round(limit_amt, 2),
+           "streak": st["streak"], "opened_today": st["opened_today"], "paused_until": None, "state": st}
+    if balance and day_pnl <= -limit_amt:
+        out.update(ok=False, why=f"daily loss limit reached ({day_pnl:+.2f}, limit −{limit_amt:.2f}) — no more trades today")
+        return out
+    if st["opened_today"] >= cfg["max_trades_day"]:
+        out.update(ok=False, why=f"{st['opened_today']} trades opened today (limit {cfg['max_trades_day']})")
+        return out
+    if st["streak"] >= cfg["loss_streak_pause"] and st["last_close"]:
+        if st["streak"] >= cfg["loss_streak_pause"] + 2:
+            out.update(ok=False, why=f"{st['streak']} losses in a row — done for today, protect your capital")
+            return out
+        until = st["last_close"] + timedelta(minutes=cfg["pause_minutes"])
+        if datetime.utcnow() < until:
+            mins = int((until - datetime.utcnow()).total_seconds() // 60) + 1
+            out.update(ok=False, paused_until=until.isoformat(), why=f"paused {mins} more min after {st['streak']} losses in a row")
+            return out
+    if symbol and cfg["symbol_cooldown_h"] > 0:
+        for r in st["closed"]:
+            if r["symbol"] == symbol:
+                if r["profit"] < 0:
+                    try:
+                        ct = datetime.strptime(r["closed_at"], "%Y-%m-%d %H:%M:%S")
+                        if datetime.utcnow() - ct < timedelta(hours=cfg["symbol_cooldown_h"]):
+                            out.update(ok=False, why=f"{symbol} lost recently — cooling off for {cfg['symbol_cooldown_h']:g}h")
+                            return out
+                    except (ValueError, TypeError):
+                        pass
+                break
+    if st["losses_today"] >= 1 and day_pnl < 0:
+        out["risk_mult"] = cfg["recovery_risk"]
+    return out
+
+
+def _memory_adjust(user_id: int, symbol: str, setup: str | None) -> tuple[int, str | None]:
+    """Performance memory: lean away from what has been losing lately, and
+    give a small nod to what has been working. Needs a minimum sample so a
+    couple of trades never swing it."""
+    with get_db() as conn:
+        rows = conn.execute(
+            f"SELECT symbol, strategy, profit FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} "
+            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 40", (user_id,)).fetchall()
+    sym = [r["profit"] for r in rows if r["symbol"] == symbol][:8]
+    stp = [r["profit"] for r in rows if setup and (r["strategy"] or "").endswith(setup)][:12]
+    delta, note = 0, None
+    if len(sym) >= 4 and sum(1 for p in sym if p > 0) / len(sym) <= 0.25:
+        delta -= 12; note = f"last {len(sym)} {symbol} trades mostly lost"
+    if len(stp) >= 6:
+        wr = sum(1 for p in stp if p > 0) / len(stp)
+        if wr <= 0.25:
+            delta -= 8; note = (note + "; " if note else "") + f"{setup} has been losing ({wr:.0%} of last {len(stp)})"
+        elif wr >= 0.6:
+            delta += 3
+    return delta, note
+
+
+def _correlated_clash(symbol: str, direction: str, open_rows) -> str | None:
+    for grp in CORRELATED:
+        if symbol in grp:
+            for o in open_rows:
+                if o["symbol"] in grp and o["symbol"] != symbol and o["type"] == direction:
+                    return f"already {direction} {o['symbol']}, which moves with {symbol}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The cycle
+# ---------------------------------------------------------------------------
 async def _run_cycle():
     await _manage_open_trades()
 
@@ -167,116 +512,145 @@ async def _run_cycle():
         CYCLE.update(state="weekend", note="Weekend window — no new entries until Sunday 22:00 UTC")
         for u in uids:
             emit(u, "info", "Weekend window — the bot opens no new trades until Sunday 22:00 UTC", key="weekend", min_gap=3600)
-        return  # no new bot entries over the weekend
+        return
 
+    cfgs = {u: bot_config.load(u) for u in uids}
     CYCLE.update(state="scanning", note="Scanning the watchlist")
-    signals = await ma.analyze_watchlist()
-    CYCLE["scanned"] = len(signals or [])
-    if not signals:
-        CYCLE.update(state="idle", note="No market data this cycle", best=None)
+    want_range = any(c["trade_ranges"] for c in cfgs.values())
+    sig_std = await asyncio.gather(*(strategy.analyze_symbol(s, allow_range=False) for s in WATCHLIST))
+    sig_rng = await asyncio.gather(*(strategy.analyze_symbol(s, allow_range=True) for s in WATCHLIST)) if want_range else None
+    signals = sorted(sig_std, key=lambda r: r["confidence"], reverse=True)
+    CYCLE["scanned"] = len(signals)
+    live = [s for s in signals if s.get("price")]
+    if not live:
+        CYCLE.update(state="idle", note="No market data this cycle", best=None, signals=[])
         for u in uids:
             emit(u, "warn", "No market data available this cycle", key="nodata", min_gap=600)
         return
     best = signals[0]
-    CYCLE["best"] = {"symbol": best["symbol"], "direction": best["direction"], "confidence": best["confidence"]}
-    summary = f"Scanned {len(signals)} symbols · best: {best['symbol']} {best['direction']} {best['confidence']}%"
-    if best["confidence"] < CONFIDENCE_THRESHOLD or best["direction"] == "HOLD":
-        CYCLE.update(state="waiting", note=f"Waiting for a signal of {CONFIDENCE_THRESHOLD}%+")
-        for u in uids:
-            emit(u, "signal", f"{summary} — below the {CONFIDENCE_THRESHOLD}% needed, waiting",
-                 key=f"scan:{best['symbol']}:{best['direction']}", min_gap=300)
-        return
+    CYCLE["best"] = {k: best.get(k) for k in ("symbol", "direction", "confidence", "setup", "trend_label", "regime")}
+    CYCLE["signals"] = [{k: s.get(k) for k in ("symbol", "direction", "confidence", "setup", "trend_label", "regime")} for s in signals]
 
-    CYCLE.update(state="signal", note=f"Strong signal: {best['symbol']} {best['direction']} {best['confidence']}%")
+    acted = False
     for u in uids:
-        emit(u, "signal", f"{summary} — strong enough to act on", key=f"hit:{best['symbol']}:{best['direction']}", min_gap=300)
-        await _maybe_trade_for_user(u, best)
+        cfg = cfgs[u]
+        pool = sorted(sig_rng, key=lambda r: r["confidence"], reverse=True) if (cfg["trade_ranges"] and sig_rng) else signals
+        top = pool[0]
+        thr = cfg["min_confidence"]
+        summary = (f"Scanned {len(pool)} symbols · best: {top['symbol']} {top['direction']} {top['confidence']}%"
+                   + (f" ({top['setup']})" if top.get("setup") else f" — {top['trend_label'].lower()}, {top['regime'].lower()}"))
+        cands = [s for s in pool if s["direction"] != "HOLD" and s["confidence"] >= thr - 12]   # memory may still lift/lower
+        if not cands:
+            emit(u, "signal", f"{summary} — no setup meets the {thr}% bar, waiting", key=f"scan:{top['symbol']}:{top['direction']}", min_gap=300)
+            continue
+        emit(u, "signal", f"{summary}", key=f"hit:{top['symbol']}:{top['direction']}", min_gap=300)
+        for s in cands:
+            if await _maybe_trade_for_user(u, s, cfg):
+                acted = True
+                break           # at most one new trade per user per cycle
+    if acted:
+        CYCLE.update(state="trading", note="Opened a trade")
+    else:
+        CYCLE.update(state="waiting", note=f"Waiting for a setup of {cfgs[uids[0]]['min_confidence']}%+")
 
 
-async def _maybe_trade_for_user(user_id: int, signal: dict):
-    with get_db() as conn:
-        settings_row = conn.execute(
-            "SELECT risk_percent, max_trades FROM settings WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        open_count = conn.execute(
-            "SELECT COUNT(*) c FROM trades WHERE user_id = ? AND status = 'OPEN'", (user_id,)
-        ).fetchone()["c"]
+async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
+    """Run one candidate through every gate; return True if a trade was opened."""
+    sym, d = signal["symbol"], signal["direction"]
 
-    if not settings_row:
-        return
+    # 1. confidence incl. performance memory
+    delta, note = _memory_adjust(user_id, sym, signal.get("setup"))
+    conf = signal["confidence"] + delta
+    if conf < cfg["min_confidence"]:
+        if note:
+            emit(user_id, "info", f"Skipped {sym} {d}: {note} — confidence {signal['confidence']}% → {conf}% (below {cfg['min_confidence']}%)", key=f"mem:{sym}", min_gap=1800)
+        return False
 
-    allowed, _ = risk_manager.check_trade_allowed(
-        open_trades=open_count, max_trades=settings_row["max_trades"], daily_loss_percent=0, max_daily_loss_percent=100,
-    )
-    if not allowed:
-        emit(user_id, "info", f"Max open trades reached ({open_count}/{settings_row['max_trades']}) — not opening more", key="max", min_gap=900)
-        return
+    # 2. time + news
+    if cfg["sessions_only"] and not in_session(sym):
+        emit(user_id, "info", f"Skipped {sym}: outside London/New York hours (07:00–20:00 UTC)", key=f"sess:{sym}", min_gap=3600)
+        return False
+    if cfg["avoid_news"]:
+        nb = await _news_block(sym)
+        if nb:
+            emit(user_id, "info", f"Skipped {sym}: high-impact news near — {nb}", key=f"news:{sym}", min_gap=1800)
+            return False
 
-    # Never stack a second position on a symbol this user already holds
-    # (otherwise the same top signal re-opens every cycle).
-    with get_db() as conn:
-        dup = conn.execute(
-            "SELECT 1 FROM trades WHERE user_id = ? AND status = 'OPEN' AND symbol = ?",
-            (user_id, signal["symbol"]),
-        ).fetchone()
-    if dup:
-        emit(user_id, "info", f"Already holding {signal['symbol']} — skipping a second position", key=f"dup:{signal['symbol']}", min_gap=900)
-        return
-
-    # Every bot order carries a stop-loss and take-profit based on recent
-    # volatility (ATR): SL = 1.5 x ATR away, TP = 2x that distance.
-    candles = await connector.get_rates(signal["symbol"], timeframe="M15", count=100)
-    atr_value = ma.atr(candles) if candles else 0
-    entry = signal.get("price") or (candles[-1]["close"] if candles else None)
-    if not atr_value or not entry:
-        log_action(user_id, "BOT_SKIPPED", f"{signal['symbol']}: no volatility data to set a stop-loss")
-        emit(user_id, "warn", f"Skipped {signal['symbol']}: no volatility data to place a safe stop-loss", key="novol", min_gap=600)
-        return
-    sl = risk_manager.calculate_stop_loss(entry, signal["direction"], atr_value)
-    tp = risk_manager.calculate_take_profit(entry, signal["direction"], atr_value)
-
+    # 3. account + safety net
     account = await connector.get_account()
     if not account.get("balance"):
         emit(user_id, "warn", "No account data from MT5 (bridge offline?) — not trading blind", key="noacct", min_gap=600)
-        return  # no account data (e.g. MT5 bridge offline) — don't trade blind
+        return False
+    rs = await _risk_state(user_id, cfg, sym, account)
+    if not rs["ok"]:
+        emit(user_id, "warn", f"Safety net: {rs['why']}", key=f"gate:{rs['why'][:24]}", min_gap=1800)
+        return False
 
-    # Size the order from the REAL stop distance and the broker's contract
-    # specs so that hitting the stop loses about risk_percent of the balance.
-    specs = await connector.get_symbol_specs(signal["symbol"])
-    sized = risk_manager.position_size_from_stop(
-        account["balance"], settings_row["risk_percent"], entry, sl, specs) if specs else None
+    # 4. limits, duplicates, correlation
+    with get_db() as conn:
+        settings_row = conn.execute("SELECT risk_percent, max_trades FROM settings WHERE user_id = ?", (user_id,)).fetchone()
+        open_rows = conn.execute("SELECT symbol, type FROM trades WHERE user_id = ? AND status = 'OPEN'", (user_id,)).fetchall()
+    if not settings_row:
+        return False
+    max_open = min(cfg["max_open"], settings_row["max_trades"])
+    if len(open_rows) >= max_open:
+        emit(user_id, "info", f"Max open trades reached ({len(open_rows)}/{max_open}) — not opening more", key="max", min_gap=900)
+        return False
+    if any(o["symbol"] == sym for o in open_rows):
+        emit(user_id, "info", f"Already holding {sym} — skipping a second position", key=f"dup:{sym}", min_gap=900)
+        return False
+    clash = _correlated_clash(sym, d, open_rows)
+    if clash:
+        emit(user_id, "info", f"Skipped {sym}: {clash}", key=f"corr:{sym}", min_gap=1800)
+        return False
+
+    # 5. the trade plan: structure stop, reward:risk target, room to the next level
+    m15 = signal.get("_m15") or await connector.get_rates(sym, timeframe="M15", count=100)
+    entry = signal.get("price")
+    plan = strategy.build_plan(signal, m15 or [], entry, cfg)
+    if not plan["ok"]:
+        log_action(user_id, "BOT_SKIPPED", f"{sym}: {plan['why']}")
+        emit(user_id, "info", f"Skipped {sym} {d}: {plan['why']}", key=f"plan:{sym}", min_gap=1800)
+        return False
+    sl, tp = plan["sl"], plan["tp"]
+
+    # 6. size from the REAL stop distance and the broker's contract specs
+    risk_pct = settings_row["risk_percent"] * rs["risk_mult"]
+    specs = await connector.get_symbol_specs(sym)
+    sized = risk_manager.position_size_from_stop(account["balance"], risk_pct, entry, sl, specs) if specs else None
     if sized:
         lots, actual_risk = sized
-        intended = account["balance"] * settings_row["risk_percent"] / 100
+        intended = account["balance"] * risk_pct / 100
         if actual_risk > intended * 2:
-            log_action(user_id, "BOT_SKIPPED",
-                       f"{signal['symbol']}: smallest lot would risk {actual_risk:.2f}, above 2x the {intended:.2f} limit")
-            emit(user_id, "warn", f"Skipped {signal['symbol']}: the smallest lot would risk {actual_risk:.2f}, more than 2x your {intended:.2f} limit",
-                 key=f"risk:{signal['symbol']}", min_gap=900)
-            return
+            log_action(user_id, "BOT_SKIPPED", f"{sym}: smallest lot would risk {actual_risk:.2f}, above 2x the {intended:.2f} limit")
+            emit(user_id, "warn", f"Skipped {sym}: the smallest lot would risk {actual_risk:.2f}, more than 2x your {intended:.2f} limit",
+                 key=f"risk:{sym}", min_gap=900)
+            return False
     else:
-        # Specs unavailable (e.g. mock mode) — old rough estimate.
-        lots = risk_manager.position_size(
-            balance=account["balance"], risk_percent=settings_row["risk_percent"], stop_loss_pips=20, pip_value=10.0,
-        )
+        lots = risk_manager.position_size(balance=account["balance"], risk_percent=risk_pct, stop_loss_pips=20, pip_value=10.0)
     lots = round(min(lots, BOT_MAX_LOT), 2)
-    result = await connector.open_trade(signal["symbol"], signal["direction"], lots, sl=sl, tp=tp)
-    if not result.get("success"):
-        log_action(user_id, "BOT_ORDER_FAILED", f"{signal['symbol']}: {result.get('error', 'rejected')}")
-        emit(user_id, "error", f"Order for {signal['symbol']} failed: {result.get('error', 'rejected')}")
-        return
 
+    result = await connector.open_trade(sym, d, lots, sl=sl, tp=tp)
+    if not result.get("success"):
+        log_action(user_id, "BOT_ORDER_FAILED", f"{sym}: {result.get('error', 'rejected')}")
+        emit(user_id, "error", f"Order for {sym} failed: {result.get('error', 'rejected')}")
+        return False
+
+    label = f"{BOT_PREFIX} · {signal.get('setup') or 'Signal'}"
+    meta = {"setup": signal.get("setup"), "confidence": conf, "raw_confidence": signal["confidence"],
+            "regime": signal.get("regime"), "trend": signal.get("trend_label"), "rr": plan["rr"],
+            "risk_dist": plan["risk_dist"], "atr": signal.get("atr"), "reasons": signal.get("reason", [])[:5],
+            "warnings": signal.get("warnings", [])[:3], "plan_note": plan["note"], "risk_pct": round(risk_pct, 2),
+            "recovery_mode": rs["risk_mult"] < 1, "memory_note": note}
     with get_db() as conn:
         conn.execute(
-            "INSERT INTO trades (user_id, symbol, type, volume, open_price, sl, tp, status, strategy, ticket) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)",
-            (user_id, signal["symbol"], signal["direction"], lots, result.get("price"), sl, tp,
-             BOT_STRATEGY, result.get("ticket")),
-        )
-    log_action(user_id, "BOT_AUTO_TRADE", f"{signal['symbol']} {signal['direction']} vol={lots} sl={sl} tp={tp} confidence={signal['confidence']}%")
-    emit(user_id, "trade", f"Opened {signal['direction']} {signal['symbol']} · {lots} lots @ {result.get('price')} · SL {sl} · TP {tp}")
-    CYCLE.update(state="trading", note=f"Opened {signal['symbol']}")
-    await ws_manager.broadcast({"event": "bot_trade", "data": {"symbol": signal["symbol"], "type": signal["direction"]}})
+            "INSERT INTO trades (user_id, symbol, type, volume, open_price, sl, tp, status, strategy, ticket, meta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)",
+            (user_id, sym, d, lots, result.get("price") or entry, sl, tp, label, result.get("ticket"), json.dumps(meta)))
+    log_action(user_id, "BOT_AUTO_TRADE", f"{sym} {d} vol={lots} sl={sl} tp={tp} R:R={plan['rr']} conf={conf}% setup={signal.get('setup')}")
+    emit(user_id, "trade", f"Opened {d} {sym} · {lots} lots @ {result.get('price') or entry} · SL {sl} · TP {tp} · {plan['rr']}R · {signal.get('setup')} ({conf}%)")
+    await ws_manager.broadcast({"event": "bot_trade", "data": {"symbol": sym, "type": d}})
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +663,7 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
     out = {"closed": 0, "already_closed": 0, "pnl": 0.0, "failed": []}
     with get_db() as conn:
         trades = conn.execute(
-            "SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN' AND strategy = ?", (user_id, BOT_STRATEGY)).fetchall()
+            f"SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN' AND {BOT_SQL}", (user_id,)).fetchall()
     if not trades:
         return out
 
@@ -307,8 +681,7 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
     for t in trades:
         pos = _match_position(t, positions) if strict else None
         if strict and pos is None:
-            with get_db() as conn:
-                conn.execute("UPDATE trades SET status = 'CLOSED', closed_at = datetime('now') WHERE id = ?", (t["id"],))
+            await _finalize_closed(t)
             out["already_closed"] += 1
             continue
         ticket = pos["ticket"] if pos else t["ticket"]
@@ -319,6 +692,8 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
                 conn.execute(
                     "UPDATE trades SET status = 'CLOSED', closed_at = datetime('now'), profit = ?, close_price = ? WHERE id = ?",
                     (profit, (pos or {}).get("current_price"), t["id"]))
+            r = _r_now(t, (pos or {}).get("current_price"))
+            _set_meta(t["id"], exit_reason="MANUAL", **({"r_multiple": r} if r is not None else {}))
             out["closed"] += 1
             out["pnl"] += profit or 0
             emit(user_id, "trade", f"Closed {t['symbol']} {t['type']} — {reason}" + (f" · P/L {profit:+.2f}" if profit is not None else ""))
@@ -337,19 +712,19 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
 # ---------------------------------------------------------------------------
 async def live_snapshot(user_id: int) -> dict:
     now = time.time()
+    cfg = bot_config.load(user_id)
     with get_db() as conn:
         running_row = conn.execute("SELECT running FROM bot_status WHERE user_id = ?", (user_id,)).fetchone()
         rows = conn.execute(
-            "SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN' AND strategy = ? ORDER BY id DESC",
-            (user_id, BOT_STRATEGY)).fetchall()
+            f"SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN' AND {BOT_SQL} ORDER BY id DESC", (user_id,)).fetchall()
         stats = conn.execute(
             "SELECT "
             " COALESCE(SUM(CASE WHEN date(opened_at) = date('now') THEN 1 ELSE 0 END), 0) AS opened_today,"
             " COALESCE(SUM(CASE WHEN status = 'CLOSED' AND date(closed_at) = date('now') THEN 1 ELSE 0 END), 0) AS closed_today,"
             " COALESCE(SUM(CASE WHEN status = 'CLOSED' AND date(closed_at) = date('now') THEN COALESCE(profit, 0) ELSE 0 END), 0) AS pnl_today,"
             " COALESCE(SUM(CASE WHEN status = 'CLOSED' AND date(closed_at) = date('now') AND profit > 0 THEN 1 ELSE 0 END), 0) AS wins_today "
-            "FROM trades WHERE user_id = ? AND strategy = ?",
-            (user_id, BOT_STRATEGY)).fetchone()
+            f"FROM trades WHERE user_id = ? AND {BOT_SQL}",
+            (user_id,)).fetchone()
 
     positions: list[dict] = []
     live_ok = True
@@ -372,31 +747,49 @@ async def live_snapshot(user_id: int) -> dict:
         profit = pos.get("profit") if pos else None
         if profit is not None:
             open_pnl += profit
+        m = _meta(t)
+        price = pos.get("current_price") if pos else None
         open_trades.append({
             "id": t["id"], "ticket": pos["ticket"] if pos else t["ticket"],
             "symbol": t["symbol"], "type": t["type"], "volume": t["volume"],
-            "open_price": t["open_price"], "current_price": pos.get("current_price") if pos else None,
-            "sl": t["sl"], "tp": t["tp"], "profit": profit, "age_min": age_min,
-            "max_hours": BOT_MAX_HOURS,
+            "open_price": t["open_price"], "current_price": price,
+            "sl": (pos.get("sl") if pos and pos.get("sl") else t["sl"]),
+            "tp": (pos.get("tp") if pos and pos.get("tp") else t["tp"]),
+            "profit": profit, "age_min": age_min, "max_hours": cfg["max_hours"],
+            "strategy": t["strategy"], "setup": m.get("setup"), "confidence": m.get("confidence"),
+            "regime": m.get("regime"), "trend": m.get("trend"), "rr": m.get("rr"),
+            "r_now": _r_now(t, price), "breakeven": bool(m.get("be_done")), "trailing": bool(m.get("trailing")),
+            "reasons": m.get("reasons") or [],
         })
 
     last_at, next_at = CYCLE.get("last_at"), CYCLE.get("next_at")
     running = bool(running_row["running"]) if running_row else False
+    risk = None
+    try:
+        rs = await _risk_state(user_id, cfg)
+        risk = {"day_pnl": rs["day_pnl"], "day_limit": rs["limit_amount"], "streak": rs["streak"],
+                "opened_today": rs["opened_today"], "max_trades_day": cfg["max_trades_day"],
+                "blocked": None if rs["ok"] else rs["why"], "recovery_mode": rs["risk_mult"] < 1}
+    except Exception:  # noqa: BLE001
+        pass
     return {
         "running": running,
         "mode": connector.mode,
         "data_live": live_ok,
+        "strategy": BOT_PREFIX,
         "cycle": {
             "state": CYCLE.get("state") if running else "stopped",
             "note": CYCLE.get("note") if running else "Bot is stopped",
             "scanned": CYCLE.get("scanned", 0),
             "best": CYCLE.get("best"),
-            "threshold": CONFIDENCE_THRESHOLD,
+            "signals": CYCLE.get("signals", []),
+            "threshold": cfg["min_confidence"],
             "interval": CHECK_INTERVAL_SECONDS,
             "last_ago": int(now - last_at) if last_at else None,
             "next_in": max(0, int(next_at - now)) if next_at else None,
             "weekend": in_weekend_window(),
         },
+        "risk": risk,
         "open_trades": open_trades,
         "stats": {
             "opened_today": stats["opened_today"], "closed_today": stats["closed_today"],

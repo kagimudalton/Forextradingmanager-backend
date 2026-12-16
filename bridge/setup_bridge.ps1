@@ -14,22 +14,48 @@ function Ask($q, $default) {
 Write-Host "QUANTIS Bridge setup" -ForegroundColor White
 
 # ---- 1. Python -----------------------------------------------------------
+# MetaTrader5 only works on 64-bit Python 3.9 - 3.13 (NOT 3.14). A broken 'py'
+# launcher (e.g. pointing at a removed 3.14) must never be trusted, so every
+# candidate is actually run before it is accepted.
 Say "Checking Python"
-$py = $null
-foreach ($c in @("py", "python")) {
-    if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break }
+function Test-Py($exe, $pyArgs) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try {
+        $out = & $exe @pyArgs -c "import sys,struct;print(sys.executable+'|'+str(sys.version_info[0]*100+sys.version_info[1])+'|'+str(struct.calcsize('P')*8))" 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+        $p = ("$out").Trim().Split('|')
+        if ([int]$p[1] -ge 309 -and [int]$p[1] -le 313 -and $p[2] -eq "64") { return $p[0] }
+    } catch { } finally { $ErrorActionPreference = $old }
+    return $null
 }
+function Find-Python {
+    foreach ($v in @("3.12", "3.13", "3.11", "3.10")) {
+        if (Get-Command py -ErrorAction SilentlyContinue) { $r = Test-Py "py" @("-$v"); if ($r) { return $r } }
+    }
+    foreach ($v in @("312", "313", "311", "310")) {
+        $path = Join-Path $env:LOCALAPPDATA "Programs\Python\Python$v\python.exe"
+        if (Test-Path $path) { $r = Test-Py $path @(); if ($r) { return $r } }
+    }
+    if (Get-Command python -ErrorAction SilentlyContinue) { $r = Test-Py "python" @(); if ($r) { return $r } }
+    return $null
+}
+$py = Find-Python
 if (-not $py) {
-    Warn "Python not found. Installing with winget (this can take a minute)..."
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Write-Host "winget is not available. Install Python from https://www.python.org/downloads/ (tick 'Add Python to PATH'), then run this script again." -ForegroundColor Red
+    Warn "No working 64-bit Python 3.9-3.13 found. Installing Python 3.12 (about 25 MB)..."
+    $inst = Join-Path $env:TEMP "python-3.12.8-amd64.exe"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $inst
+        Start-Process -FilePath $inst -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_launcher=0 Include_test=0" -Wait
+    } catch {
+        Write-Host "Could not download/install Python: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Install Python 3.12 (64-bit) from https://www.python.org/downloads/windows/ then run this again." -ForegroundColor Red
         exit 1
     }
-    winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
-    Write-Host "`nPython installed. CLOSE this window, open a NEW PowerShell, and run the same command again." -ForegroundColor Yellow
-    exit 0
+    $py = Find-Python
+    if (-not $py) { Write-Host "Python was installed but could not be started. Restart the PC and run this again." -ForegroundColor Red; exit 1 }
 }
-Ok "Using '$py' ($(& $py --version))"
+Ok "Using $py ($(& $py --version))"
+[System.IO.File]::WriteAllText((Join-Path $PSScriptRoot "python_path.txt"), $py, (New-Object System.Text.UTF8Encoding($false)))
 
 # ---- 2. MetaTrader5 package ----------------------------------------------
 Say "Installing the MetaTrader5 package"

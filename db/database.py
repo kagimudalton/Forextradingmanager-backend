@@ -333,6 +333,14 @@ CREATE TABLE IF NOT EXISTS bot_status (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Per-user bot tuning (JSON blob of overrides on top of the defaults in
+-- services/bot_config.py). One row per user.
+CREATE TABLE IF NOT EXISTS bot_config (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    cfg TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Signup requests: created the moment someone fills the signup form, before
 -- payment. Moves pending -> paid (once Pesapal confirms) -> approved
 -- (once an admin clicks Approve) or rejected. Only 'approved' rows get a
@@ -369,6 +377,7 @@ MIGRATIONS = [
     "ALTER TABLE trades ADD COLUMN notes TEXT",
     "ALTER TABLE trades ADD COLUMN emotion TEXT",
     "ALTER TABLE trades ADD COLUMN ticket INTEGER",
+    "ALTER TABLE trades ADD COLUMN meta TEXT",
     "ALTER TABLE users ADD COLUMN email TEXT",
     "ALTER TABLE pending_signups ADD COLUMN pesapal_order_tracking_id TEXT",
     "ALTER TABLE pending_signups ADD COLUMN refund_status TEXT",

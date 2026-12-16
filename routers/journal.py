@@ -41,7 +41,7 @@ def update_journal(trade_id: int, payload: JournalUpdate, user=Depends(_auth)):
 def journal_stats(user=Depends(_auth)):
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT symbol, type, profit, sl, tp, open_price, strategy, status, opened_at, closed_at "
+            "SELECT id, symbol, type, profit, sl, tp, open_price, strategy, status, meta, opened_at, closed_at "
             "FROM trades WHERE user_id = ? AND status = 'CLOSED' AND profit IS NOT NULL",
             (user["id"],),
         ).fetchall()
@@ -51,6 +51,8 @@ def journal_stats(user=Depends(_auth)):
         return {
             "total_journaled": 0, "win_rate": 0, "avg_rr": None, "best_strategy": None,
             "best_session": None, "worst_session": None, "by_strategy": [],
+            "insights": ["No closed trades yet — your journal insights will appear here."],
+            "expectancy": 0, "max_drawdown": 0, "avg_r": None,
         }
 
     wins = [t for t in trades if t["profit"] > 0]
@@ -85,7 +87,11 @@ def journal_stats(user=Depends(_auth)):
     best_session = max(by_session, key=by_session.get) if by_session else None
     worst_session = min(by_session, key=by_session.get) if by_session else None
 
+    from services import performance
+    perf = performance.compute(trades)
     return {
+        "insights": perf["insights"], "expectancy": perf["expectancy"], "max_drawdown": perf["max_drawdown"],
+        "avg_r": perf["avg_r"], "by_setup": perf["by_setup"], "by_hour": perf["by_hour"],
         "total_journaled": len(trades),
         "win_rate": win_rate,
         "avg_rr": avg_rr,

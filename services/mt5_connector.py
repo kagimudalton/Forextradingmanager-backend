@@ -287,6 +287,7 @@ class MT5Connector:
             return [{
                 "ticket": d.ticket, "symbol": d.symbol, "type": "BUY" if d.type == 0 else "SELL",
                 "volume": d.volume, "profit": d.profit, "closed_at": datetime.fromtimestamp(d.time).isoformat(),
+                "position": getattr(d, "position_id", None),
             } for d in deals]
         base = datetime.utcnow()
         return [{
@@ -439,6 +440,38 @@ class MT5Connector:
             result = mt5_native.order_send(request)
             return {"success": result.retcode == mt5_native.TRADE_RETCODE_DONE, "ticket": ticket, "retcode": result.retcode}
         return {"success": True, "ticket": ticket, "mock": True}
+
+
+    async def modify_trade(self, ticket, sl=None, tp=None) -> dict:
+        """Move SL and/or TP of an open position. Never retried automatically."""
+        if self.mode == "bridge":
+            try:
+                res = await bridge_hub.call("modify", {"ticket": int(ticket), "sl": sl, "tp": tp})
+                self._cache.pop(("positions",), None)
+                return res
+            except BridgeOffline:
+                return {"success": False, "error": "MT5 bridge is offline — change NOT sent"}
+            except BridgeError as e:
+                msg = str(e)
+                if "Unknown operation" in msg:
+                    return {"success": False, "error": "Your MT5 bridge is out of date (needs v1.2). Update it to move stops.", "needs_bridge_update": True}
+                return {"success": False, "error": msg}
+        if self.mode == "metaapi":
+            try:
+                await self._metaapi_connection.modify_position(position_id=str(ticket), stop_loss=sl, take_profit=tp)
+                return {"success": True, "ticket": ticket, "sl": sl, "tp": tp}
+            except Exception as e:  # noqa: BLE001
+                return {"success": False, "error": str(e)}
+        if self.mode == "native":
+            pos = mt5_native.positions_get(ticket=ticket)
+            if not pos:
+                return {"success": False, "error": "Position not found"}
+            p = pos[0]
+            request = {"action": mt5_native.TRADE_ACTION_SLTP, "symbol": p.symbol, "position": ticket,
+                       "sl": sl if sl is not None else p.sl, "tp": tp if tp is not None else p.tp, "magic": 20260101}
+            result = mt5_native.order_send(request)
+            return {"success": result.retcode == mt5_native.TRADE_RETCODE_DONE, "ticket": ticket, "sl": sl, "tp": tp}
+        return {"success": True, "ticket": ticket, "sl": sl, "tp": tp, "mock": True}
 
 
 connector = MT5Connector()

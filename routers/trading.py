@@ -8,7 +8,7 @@ from services.mt5_connector import connector
 from services import risk_manager
 from db.database import get_db, log_action
 from ws_manager import broadcast
-from services import bot_engine
+from services import bot_engine, bot_config
 
 router = APIRouter(tags=["trading"])
 
@@ -189,3 +189,67 @@ def bot_status(user=Depends(_auth)):
     with get_db() as conn:
         row = conn.execute("SELECT running FROM bot_status WHERE user_id = ?", (user["id"],)).fetchone()
     return {"running": bool(row["running"]) if row else False}
+
+
+# ---------------------------------------------------------------------------
+# Bot settings (risk, reward:risk, trailing, limits) — per user, bounded
+# ---------------------------------------------------------------------------
+@router.get("/bot/config")
+def get_bot_config(user=Depends(_auth)):
+    return {"config": bot_config.load(user["id"]), "fields": bot_config.describe(), "defaults": bot_config.DEFAULTS}
+
+
+@router.put("/bot/config")
+def put_bot_config(payload: dict, user=Depends(_auth)):
+    cfg = bot_config.save(user["id"], payload or {})
+    log_action(user["id"], "BOT_CONFIG", "bot settings updated")
+    bot_engine.emit(user["id"], "info", "Bot settings updated")
+    return {"config": cfg}
+
+
+@router.post("/bot/config/reset")
+def reset_bot_config(user=Depends(_auth)):
+    cfg = bot_config.reset(user["id"])
+    log_action(user["id"], "BOT_CONFIG", "bot settings reset to defaults")
+    return {"config": cfg}
+
+
+# ---------------------------------------------------------------------------
+# Adjust SL / TP of one of the user's own open trades
+# ---------------------------------------------------------------------------
+class ModifyRequest(BaseModel):
+    trade_id: int
+    sl: float | None = None
+    tp: float | None = None
+
+
+@router.post("/trade/modify")
+async def modify_trade(payload: ModifyRequest, user=Depends(_auth)):
+    if payload.sl is None and payload.tp is None:
+        raise HTTPException(400, "Give a new stop-loss and/or take-profit")
+    with get_db() as conn:
+        t = conn.execute("SELECT * FROM trades WHERE id = ? AND user_id = ? AND status = 'OPEN'",
+                         (payload.trade_id, user["id"])).fetchone()
+    if not t:
+        raise HTTPException(404, "Open trade not found")
+    positions = await connector.get_positions() if connector.mode != "mock" else []
+    pos = bot_engine._match_position(t, positions) if positions else None
+    if connector.mode != "mock" and pos is None:
+        raise HTTPException(409, "That trade is no longer open at the broker")
+    price = (pos or {}).get("current_price") or t["open_price"]
+    buy = t["type"] == "BUY"
+    if payload.sl is not None and ((buy and payload.sl >= price) or (not buy and payload.sl <= price)):
+        raise HTTPException(400, f"For a {t['type']}, the stop-loss must be {'below' if buy else 'above'} the current price ({price})")
+    if payload.tp is not None and ((buy and payload.tp <= price) or (not buy and payload.tp >= price)):
+        raise HTTPException(400, f"For a {t['type']}, the take-profit must be {'above' if buy else 'below'} the current price ({price})")
+    res = await connector.modify_trade((pos or {}).get("ticket") or t["ticket"], sl=payload.sl, tp=payload.tp)
+    if not res.get("success"):
+        raise HTTPException(502, res.get("error", "MT5 rejected the change"))
+    with get_db() as conn:
+        if payload.sl is not None:
+            conn.execute("UPDATE trades SET sl = ? WHERE id = ?", (payload.sl, t["id"]))
+        if payload.tp is not None:
+            conn.execute("UPDATE trades SET tp = ? WHERE id = ?", (payload.tp, t["id"]))
+    log_action(user["id"], "TRADE_MODIFY", f"{t['symbol']} sl={payload.sl} tp={payload.tp}")
+    bot_engine.emit(user["id"], "trade", f"You adjusted {t['symbol']}: SL {payload.sl if payload.sl is not None else '—'} · TP {payload.tp if payload.tp is not None else '—'}")
+    return {"ok": True, "sl": payload.sl, "tp": payload.tp}

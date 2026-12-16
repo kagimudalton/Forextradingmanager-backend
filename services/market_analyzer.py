@@ -107,24 +107,18 @@ def calculate_confidence(closes: List[float], candles: List[Dict]) -> tuple[int,
 
 
 async def analyze_symbol(symbol: str) -> dict:
-    candles = await connector.get_rates(symbol, timeframe="M15", count=100)
-    if not candles:
-        return {"symbol": symbol, "direction": "HOLD", "confidence": 0, "risk": "UNKNOWN", "reason": ["No data"]}
-    closes = [c["close"] for c in candles]
-    confidence, direction, reasons = calculate_confidence(closes, candles)
-    vol = detect_volatility(candles)
-    recent = candles[-30:] if len(candles) >= 30 else candles
-    resistance = round(max(c["high"] for c in recent), 5)
-    support = round(min(c["low"] for c in recent), 5)
-    return {
-        "symbol": symbol, "direction": direction, "confidence": confidence,
-        "risk": vol, "reason": reasons, "price": closes[-1],
-        "support": support, "resistance": resistance,
-        "rsi": rsi(closes), "trend": detect_trend(closes),
-    }
+    """Delegates to the same engine the bot trades with (strategy.py), so the
+    scanner, AI analyst and bot always agree. Output is a superset of the old
+    shape (direction, confidence, risk, reason, price, support, resistance,
+    rsi, trend) plus setup, regime, trend_label, warnings."""
+    from services import strategy
+    sig = await strategy.analyze_symbol(symbol)
+    sig.pop("_m15", None)
+    return sig
 
 
 async def analyze_watchlist(symbols: List[str] | None = None) -> List[dict]:
-    symbols = symbols or WATCHLIST
+    from services import strategy
+    symbols = symbols or strategy.WATCHLIST
     results = await asyncio.gather(*(analyze_symbol(s) for s in symbols))
     return sorted(results, key=lambda r: r["confidence"], reverse=True)

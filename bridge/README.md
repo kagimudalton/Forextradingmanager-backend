@@ -58,3 +58,8 @@ Keep the PC on, awake (Power settings: never sleep) and online, with MT5 open.
 1. On the website: **Admin Panel > System Status > Get pairing code** (a code like `WV23-YSXZ`, valid 10 minutes, works once).
 2. On the Windows PC: double-click **Install QUANTIS Bridge.bat** and type the code when asked.
 3. That's it. It finds MT5, saves the settings, and puts **Start QUANTIS Bridge** on the desktop. The bridge also starts by itself when Windows starts.
+
+## Version 1.2 (needed for the smarter bot)
+The bot's break-even, trailing stop and the "SL/TP" button use a new `modify` command, and its profit tracking uses
+the position id and close reason from MT5 history. Re-run the update command so you have bridge 1.2; an older
+bridge still trades but the bot will tell you "update the bridge" instead of moving stops.

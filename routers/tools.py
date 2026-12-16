@@ -3,7 +3,7 @@ from pydantic import BaseModel
 
 from services.security import get_current_user
 from services.mt5_connector import connector
-from services import risk_manager, market_analyzer as ma, narrative
+from services import risk_manager, market_analyzer as ma, narrative, strategy
 from db.database import get_db
 
 router = APIRouter(tags=["tools"])
@@ -34,7 +34,10 @@ def risk_calculator(payload: RiskCalcRequest, user=Depends(_auth)):
 @router.get("/tools/analyst/{symbol}")
 async def market_analyst(symbol: str, user=Depends(_auth)):
     analysis = await ma.analyze_symbol(symbol.upper())
-    return narrative.market_analyst_narrative(analysis)
+    with get_db() as conn:
+        rows = conn.execute("SELECT symbol, profit FROM trades WHERE user_id = ? AND status = 'CLOSED' "
+                            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 60", (user["id"],)).fetchall()
+    return narrative.market_analyst_narrative(analysis, [dict(r) for r in rows])
 
 
 @router.get("/tools/explain-trade/{trade_id}")
@@ -53,3 +56,11 @@ async def chart_rates(symbol: str, timeframe: str = "M15", count: int = 100, use
     count = min(count, 500)
     candles = await connector.get_rates(symbol.upper(), timeframe=timeframe, count=count)
     return {"symbol": symbol.upper(), "timeframe": timeframe, "candles": candles}
+
+
+@router.get("/tools/trend/{symbol}")
+async def trend_read(symbol: str, user=Depends(_auth)):
+    """What the bot sees right now: H1 trend, M15 regime, setup, levels and the reasons."""
+    sig = await strategy.analyze_symbol(symbol.upper())
+    sig.pop("_m15", None)
+    return sig
