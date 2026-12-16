@@ -16,7 +16,9 @@ SPEC: dict[str, tuple] = {
     # --- entry quality
     "min_confidence":   (72,   55,  95,  int,   "Minimum signal confidence (%)"),
     "sessions_only":    (True, None, None, bool, "Trade only London/New York hours"),
-    "avoid_news":       (True, None, None, bool, "Pause around high-impact news (needs FINNHUB_API_KEY)"),
+    "avoid_news":       (True, None, None, bool, "Pause 30 min either side of high-impact news"),
+    "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
+    "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
     "trade_ranges":     (False, None, None, bool, "Also trade sideways markets (Range Fade) — riskier"),
     # --- reward : risk
     "rr_target":        (2.0,  1.2,  4.0, float, "Target reward : risk (R)"),

@@ -154,15 +154,14 @@ def _currencies(symbol: str) -> set[str]:
 
 async def _news_block(symbol: str, now: datetime | None = None) -> str | None:
     """Reason string if a high-impact event for this symbol's currencies is
-    within ±30 minutes. Only active with a real calendar (FINNHUB_API_KEY) —
-    the built-in sample events are fake and are never acted on."""
-    if not os.getenv("FINNHUB_API_KEY"):
-        return None
+    within ±30 minutes. Uses the real free calendar feed only — the built-in
+    sample events are fake and are never acted on; if the feed is unreachable
+    the filter simply does nothing."""
     from services import economic_calendar
     now = now or datetime.utcnow()
     if time.time() - _NEWS_CACHE["at"] > 600:
         try:
-            _NEWS_CACHE["events"] = await asyncio.to_thread(economic_calendar.get_upcoming_events, 1)
+            _NEWS_CACHE["events"] = await asyncio.to_thread(economic_calendar.get_real_events, 1) or []
             _NEWS_CACHE["at"] = time.time()
         except Exception:  # noqa: BLE001
             return None
@@ -564,6 +563,10 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
     if conf < cfg["min_confidence"]:
         if note:
             emit(user_id, "info", f"Skipped {sym} {d}: {note} — confidence {signal['confidence']}% → {conf}% (below {cfg['min_confidence']}%)", key=f"mem:{sym}", min_gap=1800)
+        return False
+
+    if cfg.get("ema200_filter") and signal.get("ema200_aligned") is False:
+        emit(user_id, "info", f"Skipped {sym} {d}: against the H1 200 EMA", key=f"e200:{sym}", min_gap=3600)
         return False
 
     # 2. time + news

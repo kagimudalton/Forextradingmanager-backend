@@ -206,7 +206,8 @@ def htf_trend(h1: List[Dict]) -> Dict:
         label = "SIDEWAYS"
     note = (f"H1 {label.lower()}: EMA21 {'above' if e21[-1] > e50[-1] else 'below'} EMA50, ADX {ax['adx']:.0f}"
             + ("" if strong else " (weak trend strength)"))
-    return {"label": label, "adx": ax["adx"], "note": note, "slope": round(slope, 4),
+    e200 = ema(closes, 200)[-1] if len(closes) >= 210 else None
+    return {"label": label, "adx": ax["adx"], "note": note, "slope": round(slope, 4), "ema200": e200,
             "strength": 3 if ax["adx"] >= 30 else 2 if ax["adx"] >= 22 else 1}
 
 
@@ -352,7 +353,7 @@ def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = Fa
         "regime": reg["label"], "trend_label": h1t["label"],
         "trend": {"UPTREND": "UP", "DOWNTREND": "DOWN"}.get(h1t["label"], "NEUTRAL"),
         "htf_adx": h1t["adx"], "support": lv["support"], "resistance": lv["resistance"],
-        "ema8": e8[-1], "ema21": e21[-1], "ema50": e50[-1],
+        "ema8": e8[-1], "ema21": e21[-1], "ema50": e50[-1], "ema200_h1": h1t.get("ema200"),
         "fib": fib_levels(m15, {"UPTREND": "BUY", "DOWNTREND": "SELL"}.get(h1t["label"])),
         "risk": "HIGH" if reg["label"] == "VOLATILE" else "MEDIUM" if reg["label"] == "TRENDING" else "LOW",
     })
@@ -397,6 +398,16 @@ def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = Fa
             base["warnings"].append(f"Next {'resistance' if d == 'BUY' else 'support'} is only {room_atr:.1f} ATR away — limited room")
         elif room_atr >= 3:
             score += 4; why.append(f"Clear room ahead ({room_atr:.1f} ATR to the next level)")
+    # 200 EMA (H1): the classic long-term bias line
+    e200 = h1t.get("ema200")
+    base["ema200_aligned"] = None
+    if e200:
+        aligned = (d == "BUY" and price > e200) or (d == "SELL" and price < e200)
+        base["ema200_aligned"] = aligned
+        if aligned:
+            score += 5; why.append(f"Price is {'above' if d == 'BUY' else 'below'} the H1 200 EMA — with the long-term bias")
+        else:
+            score -= 12; base["warnings"].append(f"Price is {'below' if d == 'BUY' else 'above'} the H1 200 EMA — trading against the long-term bias")
     # Entering into an opposite-side move on the M15 DI lines
     if (d == "BUY" and reg["minus_di"] > reg["plus_di"] + 5) or (d == "SELL" and reg["plus_di"] > reg["minus_di"] + 5):
         score -= 8; base["warnings"].append("M15 directional pressure is against this trade")
@@ -454,7 +465,7 @@ async def analyze_symbol(symbol: str, allow_range: bool = False) -> Dict:
         return {"symbol": symbol, "direction": "HOLD", "confidence": 0, "risk": "UNKNOWN",
                 "reason": ["No data"], "warnings": [], "strategy": STRATEGY_NAME, "setup": None,
                 "trend": "NEUTRAL", "trend_label": "SIDEWAYS", "regime": "UNKNOWN"}
-    h1 = await connector.get_rates(symbol, timeframe="H1", count=130) or []
+    h1 = await connector.get_rates(symbol, timeframe="H1", count=260) or []
     sig = analyze(symbol, m15, h1, allow_range=allow_range)
     sig["_m15"] = m15           # for the plan builder; stripped before leaving the server
     return sig
