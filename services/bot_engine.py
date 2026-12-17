@@ -563,6 +563,7 @@ async def _run_cycle():
     CYCLE["signals"] = [{k: s.get(k) for k in ("symbol", "direction", "confidence", "setup", "trend_label", "regime")} for s in signals]
 
     acted = False
+    held = None
     for u in uids:
         cfg = cfgs[u]
         pool = sorted(sig_rng, key=lambda r: r["confidence"], reverse=True) if (cfg["trade_ranges"] and sig_rng) else signals
@@ -575,12 +576,16 @@ async def _run_cycle():
             emit(u, "signal", f"{summary} — no setup meets the {thr}% bar, waiting", key=f"scan:{top['symbol']}:{top['direction']}", min_gap=300)
             continue
         emit(u, "signal", f"{summary}", key=f"hit:{top['symbol']}:{top['direction']}", min_gap=300)
+        if top["direction"] != "HOLD" and top["confidence"] >= thr:
+            held = top
         for s in cands:
             if await _maybe_trade_for_user(u, s, cfg):
                 acted = True
                 break           # at most one new trade per user per cycle
     if acted:
         CYCLE.update(state="trading", note="Opened a trade")
+    elif held:
+        CYCLE.update(state="waiting", note=f"{held['symbol']} {held['direction']} reached {held['confidence']}% but a safety check held it back — see Activity for the reason")
     else:
         CYCLE.update(state="waiting", note=f"Waiting for a setup of {cfgs[uids[0]]['min_confidence']}%+")
 
