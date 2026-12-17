@@ -2,7 +2,7 @@ from fastapi import APIRouter, Cookie, Depends
 
 from services.security import get_current_user
 from db.database import get_db
-from services import performance
+from services import performance, review, narrative, bot_config
 
 router = APIRouter(tags=["reports"])
 
@@ -48,3 +48,21 @@ def reports_trades(limit: int = 50, user=Depends(_auth)):
             (user["id"], limit),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+@router.get("/reports/review")
+def reports_review(period: str = "week", user=Depends(_auth)):
+    """A short review of the period plus tuning suggestions the user can apply."""
+    if period not in ("day", "week", "month"):
+        period = "week"
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, symbol, type, volume, profit, status, strategy, meta, opened_at, closed_at FROM trades "
+            "WHERE user_id = ? ORDER BY id DESC LIMIT 500", (user["id"],)).fetchall()
+    trades = [dict(r) for r in rows]
+    win = review.window(trades, period)
+    bot = [t for t in win if (t.get("strategy") or "").startswith("QUANTIS Adaptive")]
+    f = review.facts(period, win, bot)
+    text = narrative.review_narrative(f, review.summary_text(f))
+    cfg = bot_config.load(user["id"])
+    return {"period": period, "stats": f, **text, "suggestions": review.suggestions(bot, cfg)}

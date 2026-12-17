@@ -19,6 +19,7 @@ SPEC: dict[str, tuple] = {
     "avoid_news":       (True, None, None, bool, "Pause 30 min either side of high-impact news"),
     "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
     "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
+    "h4_filter":        (True, None, None, bool, "Skip trades that fight the 4-hour trend"),
     "trade_ranges":     (False, None, None, bool, "Also trade sideways markets (Range Fade) — riskier"),
     # --- reward : risk
     "rr_target":        (2.0,  1.2,  4.0, float, "Target reward : risk (R)"),

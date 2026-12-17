@@ -40,14 +40,14 @@ def _post(url: str, headers: dict, payload: dict) -> dict:
         return json.loads(resp.read().decode())
 
 
-def _providers(user_msg: str, max_tokens: int):
+def _providers(user_msg: str, max_tokens: int, system: str | None = None):
     """Configured providers in order of preference. Free ones first."""
     if os.getenv("GROQ_API_KEY"):                       # free tier, no card needed
         def groq():
             d = _post("https://api.groq.com/openai/v1/chat/completions",
                       {"authorization": f"Bearer {os.environ['GROQ_API_KEY']}"},
                       {"model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), "max_tokens": max_tokens, "temperature": 0.4,
-                       "messages": [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user_msg}]})
+                       "messages": [{"role": "system", "content": system or _SYSTEM}, {"role": "user", "content": user_msg}]})
             return d["choices"][0]["message"]["content"]
         yield "groq", groq
     if os.getenv("GEMINI_API_KEY"):                     # free tier from Google AI Studio
@@ -55,7 +55,7 @@ def _providers(user_msg: str, max_tokens: int):
             m = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
             d = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
                       {"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-                      {"systemInstruction": {"parts": [{"text": _SYSTEM}]},
+                      {"systemInstruction": {"parts": [{"text": system or _SYSTEM}]},
                        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
                        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.4}})
             return "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"])
@@ -64,7 +64,7 @@ def _providers(user_msg: str, max_tokens: int):
         def claude():
             d = _post("https://api.anthropic.com/v1/messages",
                       {"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"},
-                      {"model": os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"), "max_tokens": max_tokens, "system": _SYSTEM,
+                      {"model": os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"), "max_tokens": max_tokens, "system": system or _SYSTEM,
                        "messages": [{"role": "user", "content": user_msg}]})
             return "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
         yield "anthropic", claude
@@ -75,13 +75,13 @@ def ai_provider() -> str | None:
     return next((n for n, _ in _providers("", 1)), None)
 
 
-def _llm(kind: str, facts: dict, max_tokens: int = 450) -> str | None:
+def _llm(kind: str, facts: dict, max_tokens: int = 450, system: str | None = None) -> str | None:
     ck = kind + json.dumps(facts, sort_keys=True, default=str)
     hit = _LLM_CACHE.get(ck)
     if hit and time.time() - hit[0] < 300:
         return hit[1]
     msg = f"Task: {kind}\nFacts: {json.dumps(facts, default=str)}"
-    for name, call in _providers(msg, max_tokens):      # first provider that answers wins; any error -> try next
+    for name, call in _providers(msg, max_tokens, system):      # first provider that answers wins; any error -> try next
         try:
             text = (call() or "").strip()
             if text:
@@ -243,3 +243,14 @@ def explain_trade_narrative(trade: dict) -> dict:
                                 "bot_meta": meta, "lessons": lessons}, 380) if status == "CLOSED" else None
     return {"trade_id": trade.get("id"), "narrative": llm or narrative, "ai_written": bool(llm), "planned_rr": rr,
             "r_multiple": meta.get("r_multiple"), "reasons": meta.get("reasons") or [], "study_note": study, "disclaimer": DISCLAIMER}
+
+
+_REVIEW_SYSTEM = ("You are the trading coach inside a forex platform for retail traders in Africa. Write a candid, kind review of "
+                  "130-200 words in plain English from ONLY the JSON facts. Say what worked, what hurt, and one or two things to "
+                  "watch. Do not invent numbers. Do not promise profit or tell the reader to trade. Remind them that short periods are "
+                  "mostly noise when the sample is small. No headings, bullets or emojis.")
+
+
+def review_narrative(facts: dict, fallback: str) -> dict:
+    llm = _llm("trading review", facts, 520, _REVIEW_SYSTEM) if facts.get("trades") else None
+    return {"text": llm or fallback, "ai_written": bool(llm), "ai_source": ai_provider() if llm else None}

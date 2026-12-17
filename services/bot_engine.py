@@ -462,26 +462,58 @@ async def _risk_state(user_id: int, cfg: dict, symbol: str | None = None, accoun
     return out
 
 
-def _memory_adjust(user_id: int, symbol: str, setup: str | None) -> tuple[int, str | None]:
+def _memory_adjust(user_id: int, symbol: str, setup: str | None, regime: str | None = None,
+                   hour: int | None = None) -> tuple[int, str | None]:
     """Performance memory: lean away from what has been losing lately, and
-    give a small nod to what has been working. Needs a minimum sample so a
-    couple of trades never swing it."""
+    give a small nod to what has been working. It looks at the symbol, the
+    setup, the market regime and the hour of day. Every rule needs a minimum
+    sample so a couple of trades never swing it."""
     with get_db() as conn:
         rows = conn.execute(
-            f"SELECT symbol, strategy, profit FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} "
-            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 40", (user_id,)).fetchall()
+            f"SELECT symbol, strategy, profit, meta, opened_at FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} "
+            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 60", (user_id,)).fetchall()
     sym = [r["profit"] for r in rows if r["symbol"] == symbol][:8]
     stp = [r["profit"] for r in rows if setup and (r["strategy"] or "").endswith(setup)][:12]
-    delta, note = 0, None
+    delta, notes = 0, []
     if len(sym) >= 4 and sum(1 for p in sym if p > 0) / len(sym) <= 0.25:
-        delta -= 12; note = f"last {len(sym)} {symbol} trades mostly lost"
+        delta -= 12; notes.append(f"last {len(sym)} {symbol} trades mostly lost")
     if len(stp) >= 6:
         wr = sum(1 for p in stp if p > 0) / len(stp)
         if wr <= 0.25:
-            delta -= 8; note = (note + "; " if note else "") + f"{setup} has been losing ({wr:.0%} of last {len(stp)})"
+            delta -= 8; notes.append(f"{setup} has been losing ({wr:.0%} of last {len(stp)})")
         elif wr >= 0.6:
             delta += 3
-    return delta, note
+    if regime:
+        reg = [r["profit"] for r in rows if _meta(r).get("regime") == regime][:12]
+        if len(reg) >= 6 and sum(1 for p in reg if p > 0) / len(reg) <= 0.25:
+            delta -= 8; notes.append(f"trades in {regime.lower()} markets have been losing ({len(reg)} recent)")
+    if hour is not None:
+        hrs = []
+        for r in rows:
+            try:
+                if abs(int(r["opened_at"][11:13]) - hour) <= 1:
+                    hrs.append(r["profit"])
+            except (ValueError, TypeError, IndexError):
+                continue
+        if len(hrs) >= 6 and sum(1 for p in hrs if p > 0) / len(hrs) <= 0.2:
+            delta -= 6; notes.append(f"trades around {hour:02d}:00 UTC have mostly lost ({len(hrs)})")
+    return delta, ("; ".join(notes) if notes else None)
+
+
+def _caution(user_id: int) -> tuple[int, str | None]:
+    """Self-protection: when the bot's own recent results are poor it asks for a
+    higher confidence before trading again. It only ever raises the bar."""
+    with get_db() as conn:
+        rows = conn.execute(
+            f"SELECT profit FROM trades WHERE user_id = ? AND status = 'CLOSED' AND {BOT_SQL} "
+            "AND profit IS NOT NULL ORDER BY id DESC LIMIT 10", (user_id,)).fetchall()
+    p = [r["profit"] for r in rows]
+    extra, why = 0, []
+    if len(p) >= 8 and sum(1 for x in p if x > 0) / len(p) <= 0.3:
+        extra += 6; why.append(f"only {sum(1 for x in p if x > 0)} of its last {len(p)} trades won")
+    if len(p) >= 3 and all(x <= 0 for x in p[:3]):
+        extra += 4; why.append("last 3 trades all lost")
+    return extra, ("; ".join(why) if why else None)
 
 
 def _correlated_clash(symbol: str, direction: str, open_rows) -> str | None:
@@ -558,15 +590,22 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
     sym, d = signal["symbol"], signal["direction"]
 
     # 1. confidence incl. performance memory
-    delta, note = _memory_adjust(user_id, sym, signal.get("setup"))
+    delta, note = _memory_adjust(user_id, sym, signal.get("setup"), signal.get("regime"), datetime.utcnow().hour)
+    extra, caution_note = _caution(user_id)
+    need = cfg["min_confidence"] + extra
     conf = signal["confidence"] + delta
-    if conf < cfg["min_confidence"]:
-        if note:
-            emit(user_id, "info", f"Skipped {sym} {d}: {note} — confidence {signal['confidence']}% → {conf}% (below {cfg['min_confidence']}%)", key=f"mem:{sym}", min_gap=1800)
+    if conf < need:
+        why = "; ".join(x for x in (note, f"raising the bar to {need}% — {caution_note}" if caution_note else None) if x)
+        if why:
+            emit(user_id, "info", f"Skipped {sym} {d}: {why} — confidence {signal['confidence']}% → {conf}% (needs {need}%)", key=f"mem:{sym}", min_gap=1800)
         return False
 
     if cfg.get("ema200_filter") and signal.get("ema200_aligned") is False:
         emit(user_id, "info", f"Skipped {sym} {d}: against the H1 200 EMA", key=f"e200:{sym}", min_gap=3600)
+        return False
+
+    if cfg.get("h4_filter") and signal.get("h4_aligned") is False:
+        emit(user_id, "info", f"Skipped {sym} {d}: the 4-hour trend points the other way", key=f"h4:{sym}", min_gap=3600)
         return False
 
     # 2. time + news

@@ -331,7 +331,8 @@ def _range_fade(m15, closes, rsis, reg, a) -> Optional[Dict]:
 # ---------------------------------------------------------------------------
 # Public: analyse candles -> signal
 # ---------------------------------------------------------------------------
-def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = False) -> Dict:
+def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = False, h4: Optional[List[Dict]] = None,
+            m5: Optional[List[Dict]] = None) -> Dict:
     base = {"symbol": symbol, "direction": "HOLD", "confidence": 0, "risk": "UNKNOWN", "reason": [],
             "warnings": [], "strategy": STRATEGY_NAME, "setup": None, "trend": "NEUTRAL",
             "trend_label": "SIDEWAYS", "regime": "UNKNOWN"}
@@ -346,6 +347,7 @@ def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = Fa
     price = closes[-1]
     reg = regime(m15)
     h1t = htf_trend(h1)
+    h4t = htf_trend(h4) if h4 and len(h4) >= 60 else None
     lv = nearest_levels(price, m15[-90:], h1[-120:] if h1 else [])
 
     base.update({
@@ -354,6 +356,7 @@ def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = Fa
         "trend": {"UPTREND": "UP", "DOWNTREND": "DOWN"}.get(h1t["label"], "NEUTRAL"),
         "htf_adx": h1t["adx"], "support": lv["support"], "resistance": lv["resistance"],
         "ema8": e8[-1], "ema21": e21[-1], "ema50": e50[-1], "ema200_h1": h1t.get("ema200"),
+        "h4_trend": h4t["label"] if h4t else None,
         "fib": fib_levels(m15, {"UPTREND": "BUY", "DOWNTREND": "SELL"}.get(h1t["label"])),
         "risk": "HIGH" if reg["label"] == "VOLATILE" else "MEDIUM" if reg["label"] == "TRENDING" else "LOW",
     })
@@ -398,6 +401,31 @@ def analyze(symbol: str, m15: List[Dict], h1: List[Dict], allow_range: bool = Fa
             base["warnings"].append(f"Next {'resistance' if d == 'BUY' else 'support'} is only {room_atr:.1f} ATR away — limited room")
         elif room_atr >= 3:
             score += 4; why.append(f"Clear room ahead ({room_atr:.1f} ATR to the next level)")
+    # 4-hour trend: the bigger picture
+    base["h4_aligned"] = None
+    if h4t:
+        want = "UPTREND" if d == "BUY" else "DOWNTREND"
+        opp = "DOWNTREND" if d == "BUY" else "UPTREND"
+        if h4t["label"] == want:
+            base["h4_aligned"] = True
+            score += 4; why.append("The 4-hour trend agrees with the trade direction")
+        elif h4t["label"] == opp:
+            base["h4_aligned"] = False
+            score -= 10; base["warnings"].append("The 4-hour trend points the other way — higher-timeframe conflict")
+    # 5-minute trigger: is the very short-term momentum turning our way right now?
+    base["m5_trigger"] = None
+    if m5 and len(m5) >= 40:
+        c5 = [x["close"] for x in m5]
+        f5, s5 = ema(c5, 8), ema(c5, 21)
+        last5 = m5[-1]
+        up5 = f5[-1] > s5[-1] and last5["close"] >= f5[-1]
+        dn5 = f5[-1] < s5[-1] and last5["close"] <= f5[-1]
+        if (d == "BUY" and up5) or (d == "SELL" and dn5):
+            base["m5_trigger"] = True
+            score += 4; why.append("5-minute momentum is turning with the trade (entry timing)")
+        elif (d == "BUY" and dn5) or (d == "SELL" and up5):
+            base["m5_trigger"] = False
+            score -= 6; base["warnings"].append("5-minute momentum is still against the trade — entry may be early")
     # 200 EMA (H1): the classic long-term bias line
     e200 = h1t.get("ema200")
     base["ema200_aligned"] = None
@@ -466,6 +494,14 @@ async def analyze_symbol(symbol: str, allow_range: bool = False) -> Dict:
                 "reason": ["No data"], "warnings": [], "strategy": STRATEGY_NAME, "setup": None,
                 "trend": "NEUTRAL", "trend_label": "SIDEWAYS", "regime": "UNKNOWN"}
     h1 = await connector.get_rates(symbol, timeframe="H1", count=260) or []
-    sig = analyze(symbol, m15, h1, allow_range=allow_range)
+    try:
+        h4 = await connector.get_rates(symbol, timeframe="H4", count=120) or []
+    except Exception:  # noqa: BLE001
+        h4 = []
+    try:
+        m5 = await connector.get_rates(symbol, timeframe="M5", count=80) or []
+    except Exception:  # noqa: BLE001
+        m5 = []
+    sig = analyze(symbol, m15, h1, allow_range=allow_range, h4=h4, m5=m5)
     sig["_m15"] = m15           # for the plan builder; stripped before leaving the server
     return sig

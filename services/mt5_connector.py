@@ -322,6 +322,17 @@ class MT5Connector:
             } for r in rates]
         return self._mock_rates(symbol, count)
 
+    async def get_long_rates(self, symbol: str, timeframe: str, count: int) -> list[dict]:
+        """Long candle history for backtests. Bypasses the short live-data cache
+        (so it never replaces what the bot is using) and allows a slow answer."""
+        if self.mode == "bridge":
+            try:
+                return await bridge_hub.call("rates", {"symbol": symbol, "timeframe": timeframe, "count": int(count)}, timeout=60)
+            except (BridgeOffline, BridgeError) as e:
+                print(f"[mt5_connector] bridge history failed: {e}")
+                return []
+        return await self.get_rates(symbol, timeframe=timeframe, count=count)
+
     def _mock_rates(self, symbol: str, count: int) -> list[dict]:
         seed = sum(ord(c) for c in symbol)
         rng = random.Random(seed + int(time.time() // 3600))
