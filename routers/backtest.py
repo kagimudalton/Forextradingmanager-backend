@@ -67,3 +67,47 @@ async def backtest_adaptive(payload: AdaptiveBacktest, user=Depends(_auth)):
         raise HTTPException(400, result["error"])
     result["settings_used"] = "your Bot settings" if payload.use_my_settings else "safe defaults"
     return result
+
+
+class CompareBacktest(BaseModel):
+    symbol: str = "EURUSD"
+    days: int = 30
+    balance: float = 1000
+    risk_pct: float = 1.0
+
+
+# Same data, a few rule variations. Shows what each strict filter actually costs or saves.
+COMPARE_VARIANTS = [
+    ("Safe defaults", {}),
+    ("200 EMA filter off", {"ema200_filter": False}),
+    ("H4 filter off", {"h4_filter": False}),
+    ("Both filters off", {"ema200_filter": False, "h4_filter": False}),
+    ("Confidence 68", {"min_confidence": 68}),
+    ("Both off + confidence 68", {"ema200_filter": False, "h4_filter": False, "min_confidence": 68}),
+]
+
+
+@router.post("/backtest/compare")
+async def backtest_compare(payload: CompareBacktest, user=Depends(_auth)):
+    """Run one symbol through several rule variations on the same history."""
+    if connector.mode == "mock":
+        raise HTTPException(400, "No MT5 connection — a backtest on simulated candles would be meaningless. Link the bridge first.")
+    sym = payload.symbol.upper().strip()
+    days = min(max(payload.days, 7), 60)
+    risk = min(max(payload.risk_pct, 0.1), 5.0)
+    m15 = await connector.get_long_rates(sym, "M15", days * 96 + 200)
+    if not m15:
+        raise HTTPException(502, f"Could not load {sym} history from MT5 (is the bridge online and the symbol available?)")
+    h1 = await connector.get_long_rates(sym, "H1", days * 24 + 300)
+    h4 = await connector.get_long_rates(sym, "H4", days * 6 + 140)
+    m5 = await connector.get_long_rates(sym, "M5", min(days * 288 + 100, 9000))
+    base = dict(bot_config.DEFAULTS)
+    out = []
+    for name, change in COMPARE_VARIANTS:
+        cfg = {**base, **change}
+        r = await asyncio.to_thread(strategy_backtest.simulate, sym, m15, h1, h4, cfg, max(payload.balance, 10), risk, None, m5)
+        if "error" in r:
+            raise HTTPException(400, r["error"])
+        out.append({"name": name, "symbol": sym, "trades": r["trades"], "wins": r["wins"], "total_r": r["total_r"],
+                    "avg_r": r["avg_r"], "win_rate": r["win_rate"], "max_drawdown_money": r["max_drawdown_money"]})
+    return {"symbol": sym, "days": days, "variants": out}

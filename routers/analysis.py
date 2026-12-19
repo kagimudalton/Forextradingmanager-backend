@@ -23,7 +23,7 @@ async def analyze(user=Depends(_auth)):
                 (r["symbol"], r["direction"], r["confidence"], r["risk"], json.dumps(r["reason"])),
             )
     log_action(user["id"], "ANALYZE_MARKETS", f"{len(results)} symbols analyzed")
-    await broadcast({"event": "analysis_complete", "data": results})
+    await broadcast({"event": "analysis_complete", "data": results}, user["id"])
     return results
 
 

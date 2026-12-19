@@ -123,6 +123,7 @@ class MT5Connector:
     # ------------------------------------------------------------------
     # Bridge mode helpers
     # ------------------------------------------------------------------
+    _STALE_MAX = 90.0   # seconds a cached answer may be reused when the bridge is offline
     _TTL = {"account": 2.0, "positions": 2.0, "history": 30.0, "rates": 15.0}
 
     def _bridge_label(self):
@@ -146,7 +147,7 @@ class MT5Connector:
             data = await bridge_hub.call(op, args)
         except (BridgeOffline, BridgeError) as e:
             self._bridge_label()
-            if hit:                      # serve slightly stale rather than blank
+            if hit and now - hit[0] < self._STALE_MAX:   # briefly stale is OK; old data is not
                 return hit[1]
             print(f"[mt5_connector] bridge {op} failed: {e}")
             return default
@@ -164,7 +165,7 @@ class MT5Connector:
             data = await bridge_hub.call("rates", {"symbol": symbol, "timeframe": timeframe, "count": count})
         except (BridgeOffline, BridgeError) as e:
             self._bridge_label()
-            if hit:
+            if hit and now - hit[0] < self._STALE_MAX:
                 return hit[1][-count:]
             print(f"[mt5_connector] bridge rates failed: {e}")
             return []

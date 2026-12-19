@@ -18,9 +18,15 @@ SPEC: dict[str, tuple] = {
     "sessions_only":    (True, None, None, bool, "Trade only London/New York hours"),
     "avoid_news":       (True, None, None, bool, "Pause 30 min either side of high-impact news"),
     "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
-    "ema200_filter":    (True, None, None, bool, "Only trade with the H1 200 EMA (buy above it, sell below it)"),
     "h4_filter":        (True, None, None, bool, "Skip trades that fight the 4-hour trend"),
     "trade_ranges":     (False, None, None, bool, "Also trade sideways markets (Range Fade) — riskier"),
+    # --- which pairs may trade
+    "trade_xauusd":     (True, None, None, bool, "Trade XAUUSD (gold)"),
+    "trade_eurusd":     (True, None, None, bool, "Trade EURUSD"),
+    "trade_gbpusd":     (True, None, None, bool, "Trade GBPUSD"),
+    "trade_usdjpy":     (True, None, None, bool, "Trade USDJPY"),
+    "trade_nas100":     (True, None, None, bool, "Trade NAS100"),
+    "trade_btcusd":     (True, None, None, bool, "Trade BTCUSD (Bitcoin)"),
     # --- reward : risk
     "rr_target":        (2.0,  1.2,  4.0, float, "Target reward : risk (R)"),
     "min_rr":           (1.5,  1.0,  3.0, float, "Skip trades with less than this R of room"),

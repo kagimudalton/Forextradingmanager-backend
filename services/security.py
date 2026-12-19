@@ -72,3 +72,17 @@ def get_current_user(session_token: str | None = Cookie(default=None)):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Account disabled")
 
     return {"id": row["user_id"], "username": row["username"], "role": row["role"]}
+
+
+def user_id_from_token(token: str | None) -> int | None:
+    """Quietly resolve a session cookie to a user id (None if missing/expired)."""
+    if not token:
+        return None
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT s.user_id, s.expires_at, u.is_active FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?", (token,)).fetchone()
+        if row and row["is_active"] and datetime.fromisoformat(row["expires_at"]) >= datetime.utcnow():
+            return row["user_id"]
+    except Exception:  # noqa: BLE001
+        pass
+    return None

@@ -100,3 +100,53 @@ def journal_stats(user=Depends(_auth)):
         "worst_session": worst_session,
         "by_strategy": sorted(by_strategy.values(), key=lambda s: s["pnl"], reverse=True),
     }
+
+
+@router.get("/journal/sources")
+async def journal_sources(days: int = 30, user=Depends(_auth)):
+    """Bot trades vs trades you placed yourself in MT5, from the broker's own history."""
+    import time
+    from datetime import datetime
+    from services.mt5_connector import connector
+    from services import shadow
+    days = min(max(days, 1), 90)
+    try:
+        deals = await connector.get_history(days)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Could not read MT5 history: {e}")
+    with get_db() as conn:
+        bot_tix = {r["ticket"] for r in conn.execute(
+            "SELECT ticket FROM trades WHERE user_id = ? AND ticket IS NOT NULL AND strategy LIKE 'QUANTIS Adaptive%'", (user["id"],)).fetchall()}
+        skipped = [dict(r) for r in conn.execute(
+            "SELECT symbol, direction, reason, created_ts FROM skipped_setups WHERE user_id = ? AND created_ts >= ?",
+            (user["id"], time.time() - (days + 2) * 86400)).fetchall()]
+    pos: dict = {}
+    for d in deals:
+        key = d.get("position") or d.get("ticket")
+        p = pos.setdefault(key, {"symbol": d.get("symbol"), "type": d.get("type"), "profit": 0.0, "closed_at": d.get("closed_at")})
+        p["profit"] += d.get("profit") or 0
+        p["closed_at"] = d.get("closed_at") or p["closed_at"]
+        pos[key] = p
+    groups = {"bot": {"trades": 0, "wins": 0, "net": 0.0}, "manual": {"trades": 0, "wins": 0, "net": 0.0}}
+    manual = []
+    for key, p in pos.items():
+        g = groups["bot" if key in bot_tix else "manual"]
+        g["trades"] += 1; g["net"] += p["profit"]; g["wins"] += 1 if p["profit"] > 0 else 0
+        if key not in bot_tix:
+            try:
+                ts = datetime.fromisoformat(p["closed_at"]).timestamp()
+            except Exception:  # noqa: BLE001
+                ts = None
+            hint = None
+            if ts:
+                for sk in skipped:
+                    if sk["symbol"] == p["symbol"] and sk["direction"] == p["type"] and ts - 86400 <= sk["created_ts"] <= ts + 3600:
+                        hint = shadow.LABELS.get(sk["reason"], sk["reason"]); break
+            manual.append({"symbol": p["symbol"], "type": p["type"], "profit": round(p["profit"], 2), "closed_at": p["closed_at"], "bot_skipped": hint})
+    out = {}
+    for k, g in groups.items():
+        out[k] = {"trades": g["trades"], "wins": g["wins"], "net": round(g["net"], 2),
+                  "win_rate": round(g["wins"] / g["trades"] * 100) if g["trades"] else None,
+                  "avg": round(g["net"] / g["trades"], 2) if g["trades"] else None}
+    manual.sort(key=lambda m: m["closed_at"] or "", reverse=True)
+    return {"days": days, **out, "manual_recent": manual[:15]}

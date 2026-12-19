@@ -8,7 +8,7 @@ from services.mt5_connector import connector
 from services import risk_manager
 from db.database import get_db, log_action
 from ws_manager import broadcast
-from services import bot_engine, bot_config
+from services import bot_engine, bot_config, shadow
 
 router = APIRouter(tags=["trading"])
 
@@ -76,7 +76,7 @@ async def _execute_trade(payload: TradeRequest, direction: str, user: dict):
              payload.sl, payload.tp, payload.strategy, result.get("ticket")),
         )
     log_action(user["id"], f"TRADE_{direction}", f"{payload.symbol} vol={payload.volume}")
-    await broadcast({"event": "trade_opened", "data": result})
+    await broadcast({"event": "trade_opened", "data": result}, user["id"])
     return result
 
 
@@ -120,7 +120,7 @@ async def trade_close(payload: CloseRequest, user=Depends(_auth)):
     result = await _close_ticket(payload.ticket, user, positions)
     if not result.get("success"):
         raise HTTPException(400, f"Close failed: {result}")
-    await broadcast({"event": "trade_closed", "data": result})
+    await broadcast({"event": "trade_closed", "data": result}, user["id"])
     return result
 
 
@@ -139,7 +139,7 @@ async def trade_close_all(user=Depends(_auth)):
         else:
             failed.append({"ticket": p["ticket"], "error": r.get("error", "rejected")})
     log_action(user["id"], "TRADE_CLOSE_ALL", f"closed={closed} failed={len(failed)}")
-    await broadcast({"event": "trade_closed", "data": {"closed": closed}})
+    await broadcast({"event": "trade_closed", "data": {"closed": closed}}, user["id"])
     return {"closed": closed, "failed": failed}
 
 
@@ -153,7 +153,7 @@ async def bot_start(user=Depends(_auth)):
         )
     log_action(user["id"], "BOT_START")
     bot_engine.emit(user["id"], "info", "Bot started — scanning every 45 seconds")
-    await broadcast({"event": "bot_status", "data": {"running": True}})
+    await broadcast({"event": "bot_status", "data": {"running": True}}, user["id"])
     return {"running": True}
 
 
@@ -170,7 +170,7 @@ async def bot_stop(close_trades: bool = True, user=Depends(_auth)):
         )
     log_action(user["id"], "BOT_STOP")
     bot_engine.emit(user["id"], "info", "Bot stopped" + (" — closing its open trades" if close_trades else ""))
-    await broadcast({"event": "bot_status", "data": {"running": False}})
+    await broadcast({"event": "bot_status", "data": {"running": False}}, user["id"])
 
     result = {"closed": 0, "already_closed": 0, "pnl": 0.0, "failed": []}
     if close_trades:
@@ -182,6 +182,12 @@ async def bot_stop(close_trades: bool = True, user=Depends(_auth)):
 async def bot_live(user=Depends(_auth)):
     """Everything the dashboard's Live Bot window needs, for THIS user only."""
     return await bot_engine.live_snapshot(user["id"])
+
+
+@router.get("/bot/shadow")
+def bot_shadow(days: int = 14, user=Depends(_auth)):
+    """Scoreboard of setups the bot skipped: would each kind of skip have won or lost?"""
+    return shadow.summary(user["id"], min(max(days, 1), 60))
 
 
 @router.get("/bot/status")

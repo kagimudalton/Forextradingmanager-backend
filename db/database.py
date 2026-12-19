@@ -341,6 +341,40 @@ CREATE TABLE IF NOT EXISTS bot_config (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Alerts: where each user wants to be told about bot events (Telegram and/or email).
+CREATE TABLE IF NOT EXISTS alert_prefs (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    telegram_chat_id TEXT,
+    link_code TEXT,
+    link_code_ts REAL,
+    email_on INTEGER NOT NULL DEFAULT 0,
+    on_open INTEGER NOT NULL DEFAULT 1,
+    on_close INTEGER NOT NULL DEFAULT 1,
+    on_offline INTEGER NOT NULL DEFAULT 1,
+    on_limit INTEGER NOT NULL DEFAULT 1
+);
+
+-- Shadow tracker: setups the bot skipped, with the trade it WOULD have taken,
+-- later resolved against real prices to see whether each skip cost or saved money.
+CREATE TABLE IF NOT EXISTS skipped_setups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    confidence REAL,
+    setup TEXT,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    entry REAL NOT NULL,
+    sl REAL NOT NULL,
+    tp REAL NOT NULL,
+    rr REAL,
+    created_ts REAL NOT NULL,
+    outcome TEXT,
+    r_result REAL,
+    resolved_ts REAL
+);
+
 -- Signup requests: created the moment someone fills the signup form, before
 -- payment. Moves pending -> paid (once Pesapal confirms) -> approved
 -- (once an admin clicks Approve) or rejected. Only 'approved' rows get a

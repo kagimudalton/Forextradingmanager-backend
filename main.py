@@ -1,7 +1,9 @@
 import asyncio
 import os
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from routers import alerts as alerts_router
+from services.security import user_id_from_token
+from fastapi import Cookie, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from db.database import init_db, get_db
@@ -45,6 +47,7 @@ app.include_router(backtest.router, prefix="/api")
 app.include_router(signup.router, prefix="/api")
 app.include_router(webhooks.router, prefix="/api")
 app.include_router(bridge.router, prefix="/api")
+app.include_router(alerts_router.router, prefix="/api")
 
 
 @app.get("/")
@@ -97,8 +100,8 @@ def _seed_admin():
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await ws_manager.connect(websocket)
+async def websocket_endpoint(websocket: WebSocket, session_token: str | None = Cookie(default=None)):
+    await ws_manager.connect(websocket, user_id_from_token(session_token))
     try:
         while True:
             await websocket.receive_text()

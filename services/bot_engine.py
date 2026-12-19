@@ -25,6 +25,7 @@ from collections import deque
 from datetime import datetime, timedelta
 
 from db.database import get_db, log_action
+from services import shadow, alerts
 from services import bot_config, risk_manager, strategy
 from services.mt5_connector import connector
 import ws_manager
@@ -243,6 +244,8 @@ async def _finalize_closed(t):
     pl = f" · P/L {res['profit']:+.2f}" if res else ""
     log_action(t["user_id"], "TRADE_SYNC_CLOSED", f"{t['symbol']} {why}{pl}")
     emit(t["user_id"], "trade" if res else "info", f"{t['symbol']} {t['type']} closed — {why}{pl}")
+    _p = (res or {}).get("profit")
+    alerts.send(t["user_id"], "close", f"{'✅' if (_p or 0) >= 0 else '🔴'} {t['symbol']} {t['type']} closed", f"{why}{pl}")
 
 
 async def _backfill_profits():
@@ -278,7 +281,9 @@ async def _close_bot_position(t, pos, reason: str, cfg=None) -> bool:
         _set_meta(t["id"], exit_reason=reason, **({"r_multiple": r} if r is not None else {}))
         log_action(t["user_id"], "BOT_AUTO_CLOSE", f"{t['symbol']} {reason} profit={pos.get('profit')}")
         emit(t["user_id"], "trade", f"Closed {t['symbol']} {t['type']} — {reason} · P/L {pos.get('profit', 0):+.2f}")
-        await ws_manager.broadcast({"event": "trade_closed", "data": {"ticket": pos["ticket"], "reason": reason}})
+        _pl = pos.get("profit") or 0
+        alerts.send(t["user_id"], "close", f"{'✅' if _pl >= 0 else '🔴'} Closed {t['symbol']} {t['type']}", f"{reason}\nP/L {_pl:+.2f}")
+        await ws_manager.broadcast({"event": "trade_closed", "data": {"ticket": pos["ticket"], "reason": reason}}, t["user_id"])
         return True
     log_action(t["user_id"], "BOT_CLOSE_FAILED", f"{t['symbol']}: {res.get('error', 'rejected')}")
     emit(t["user_id"], "error", f"Could not close {t['symbol']}: {res.get('error', 'rejected')}", key=f"closefail:{t['id']}", min_gap=300)
@@ -545,6 +550,19 @@ async def _run_cycle():
             emit(u, "info", "Weekend window — the bot opens no new trades until Sunday 22:00 UTC", key="weekend", min_gap=3600)
         return
 
+    if connector.mode == "bridge" and not connector.data_available():
+        CYCLE.update(state="offline", note="MT5 bridge is offline — paused, not scanning stale prices", best=None, signals=[], scanned=0)
+        for u in uids:
+            emit(u, "warn", "MT5 bridge is offline — the bot is paused until it reconnects (no scanning on old prices)", key="bridge_off", min_gap=900)
+            if not CYCLE.get("was_offline"):
+                alerts.send(u, "offline", "⚠️ MT5 bridge offline", "The bot is paused. Check that the bridge window is open and MT5 is logged in on your PC.")
+        CYCLE["was_offline"] = True
+        return
+    if CYCLE.get("was_offline"):
+        CYCLE["was_offline"] = False
+        for u in uids:
+            alerts.send(u, "offline", "✅ MT5 bridge back online", "The bot is scanning again.")
+
     cfgs = {u: bot_config.load(u) for u in uids}
     CYCLE.update(state="scanning", note="Scanning the watchlist")
     want_range = any(c["trade_ranges"] for c in cfgs.values())
@@ -571,7 +589,8 @@ async def _run_cycle():
         thr = cfg["min_confidence"]
         summary = (f"Scanned {len(pool)} symbols · best: {top['symbol']} {top['direction']} {top['confidence']}%"
                    + (f" ({top['setup']})" if top.get("setup") else f" — {top['trend_label'].lower()}, {top['regime'].lower()}"))
-        cands = [s for s in pool if s["direction"] != "HOLD" and s["confidence"] >= thr - 12]   # memory may still lift/lower
+        cands = [s for s in pool if s["direction"] != "HOLD" and s["confidence"] >= thr - 12   # memory may still lift/lower
+                 and cfg.get("trade_" + s["symbol"].lower(), True)]
         if not cands:
             emit(u, "signal", f"{summary} — no setup meets the {thr}% bar, waiting", key=f"scan:{top['symbol']}:{top['direction']}", min_gap=300)
             continue
@@ -582,6 +601,10 @@ async def _run_cycle():
             if await _maybe_trade_for_user(u, s, cfg):
                 acted = True
                 break           # at most one new trade per user per cycle
+    try:
+        await shadow.resolve(connector)
+    except Exception as e:  # noqa: BLE001
+        print(f"[bot_engine] shadow resolve failed: {e}")
     if acted:
         CYCLE.update(state="trading", note="Opened a trade")
     elif held:
@@ -600,26 +623,32 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
     need = cfg["min_confidence"] + extra
     conf = signal["confidence"] + delta
     if conf < need:
+        shadow.record(user_id, signal, cfg, "below_bar" if signal["confidence"] < cfg["min_confidence"] else "memory",
+                      note or "", conf=signal["confidence"])
         why = "; ".join(x for x in (note, f"raising the bar to {need}% — {caution_note}" if caution_note else None) if x)
         if why:
             emit(user_id, "info", f"Skipped {sym} {d}: {why} — confidence {signal['confidence']}% → {conf}% (needs {need}%)", key=f"mem:{sym}", min_gap=1800)
         return False
 
     if cfg.get("ema200_filter") and signal.get("ema200_aligned") is False:
+        shadow.record(user_id, signal, cfg, "ema200")
         emit(user_id, "info", f"Skipped {sym} {d}: against the H1 200 EMA", key=f"e200:{sym}", min_gap=3600)
         return False
 
     if cfg.get("h4_filter") and signal.get("h4_aligned") is False:
+        shadow.record(user_id, signal, cfg, "h4")
         emit(user_id, "info", f"Skipped {sym} {d}: the 4-hour trend points the other way", key=f"h4:{sym}", min_gap=3600)
         return False
 
     # 2. time + news
     if cfg["sessions_only"] and not in_session(sym):
+        shadow.record(user_id, signal, cfg, "session")
         emit(user_id, "info", f"Skipped {sym}: outside London/New York hours (07:00–20:00 UTC)", key=f"sess:{sym}", min_gap=3600)
         return False
     if cfg["avoid_news"]:
         nb = await _news_block(sym)
         if nb:
+            shadow.record(user_id, signal, cfg, "news", nb)
             emit(user_id, "info", f"Skipped {sym}: high-impact news near — {nb}", key=f"news:{sym}", min_gap=1800)
             return False
 
@@ -630,6 +659,8 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
         return False
     rs = await _risk_state(user_id, cfg, sym, account)
     if not rs["ok"]:
+        shadow.record(user_id, signal, cfg, "safety", rs["why"])
+        alerts.send(user_id, "limit", "🛑 Safety net stopped new trades", rs["why"], key=f"lim:{rs['why'][:20]}", min_gap=6 * 3600)
         emit(user_id, "warn", f"Safety net: {rs['why']}", key=f"gate:{rs['why'][:24]}", min_gap=1800)
         return False
 
@@ -641,6 +672,7 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
         return False
     max_open = min(cfg["max_open"], settings_row["max_trades"])
     if len(open_rows) >= max_open:
+        shadow.record(user_id, signal, cfg, "limits", "max open trades")
         emit(user_id, "info", f"Max open trades reached ({len(open_rows)}/{max_open}) — not opening more", key="max", min_gap=900)
         return False
     if any(o["symbol"] == sym for o in open_rows):
@@ -648,6 +680,7 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
         return False
     clash = _correlated_clash(sym, d, open_rows)
     if clash:
+        shadow.record(user_id, signal, cfg, "limits", clash)
         emit(user_id, "info", f"Skipped {sym}: {clash}", key=f"corr:{sym}", min_gap=1800)
         return False
 
@@ -669,6 +702,7 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
         lots, actual_risk = sized
         intended = account["balance"] * risk_pct / 100
         if actual_risk > intended * 2:
+            shadow.record(user_id, signal, cfg, "lot_size", "smallest lot too large")
             log_action(user_id, "BOT_SKIPPED", f"{sym}: smallest lot would risk {actual_risk:.2f}, above 2x the {intended:.2f} limit")
             emit(user_id, "warn", f"Skipped {sym}: the smallest lot would risk {actual_risk:.2f}, more than 2x your {intended:.2f} limit",
                  key=f"risk:{sym}", min_gap=900)
@@ -696,7 +730,9 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
             (user_id, sym, d, lots, result.get("price") or entry, sl, tp, label, result.get("ticket"), json.dumps(meta)))
     log_action(user_id, "BOT_AUTO_TRADE", f"{sym} {d} vol={lots} sl={sl} tp={tp} R:R={plan['rr']} conf={conf}% setup={signal.get('setup')}")
     emit(user_id, "trade", f"Opened {d} {sym} · {lots} lots @ {result.get('price') or entry} · SL {sl} · TP {tp} · {plan['rr']}R · {signal.get('setup')} ({conf}%)")
-    await ws_manager.broadcast({"event": "bot_trade", "data": {"symbol": sym, "type": d}})
+    alerts.send(user_id, "open", f"🟢 Opened {d} {sym}",
+                f"{lots} lots @ {result.get('price') or entry}\nStop {sl} · Target {tp} · {plan['rr']}R\n{signal.get('setup')} ({conf}%)")
+    await ws_manager.broadcast({"event": "bot_trade", "data": {"symbol": sym, "type": d}}, user_id)
     return True
 
 
@@ -750,7 +786,7 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
             emit(user_id, "error", f"Could not close {t['symbol']}: {err}")
     out["pnl"] = round(out["pnl"], 2)
     log_action(user_id, "BOT_CLOSE_ALL", f"{reason}: closed={out['closed']} synced={out['already_closed']} failed={len(out['failed'])} pnl={out['pnl']}")
-    await ws_manager.broadcast({"event": "trade_closed", "data": {"closed": out["closed"]}})
+    await ws_manager.broadcast({"event": "trade_closed", "data": {"closed": out["closed"]}}, user_id)
     return out
 
 
