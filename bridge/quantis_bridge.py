@@ -19,13 +19,14 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 # --------------------------------------------------------------------------
 # Config: environment variables, or a `.env` file next to this script
 # --------------------------------------------------------------------------
 def _load_env_file():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    # ENV_FILE lets one copy of this script serve many customers on a VPS
+    path = os.getenv("ENV_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     if not os.path.exists(path):
         return
     with open(path, encoding="utf-8-sig") as f:
@@ -47,6 +48,10 @@ MAX_LOT = float(os.getenv("MAX_LOT", "1.0"))               # hard cap per order
 ALLOW_LIVE = os.getenv("ALLOW_LIVE", "0") == "1"           # must be explicitly enabled for real money
 ALLOW_TRADING = os.getenv("ALLOW_TRADING", "1") == "1"     # set 0 for read-only
 MT5_PATH = os.getenv("MT5_PATH", "")                       # optional path to terminal64.exe
+MT5_LOGIN = os.getenv("MT5_LOGIN", "")                     # optional: let the bridge log the terminal in itself (VPS)
+MT5_PASSWORD = os.getenv("MT5_PASSWORD", "")
+MT5_SERVER = os.getenv("MT5_SERVER", "")
+MT5_PORTABLE = os.getenv("MT5_PORTABLE", "0") == "1"       # keep this terminal's data in its own folder
 MAGIC = 20260101
 
 try:
@@ -350,9 +355,14 @@ def main():
     if not BACKEND_URL or not BRIDGE_KEY:
         sys.exit("Set BACKEND_URL and BRIDGE_KEY (in .env or environment). See README.md")
 
-    ok = mt5.initialize(MT5_PATH) if MT5_PATH else mt5.initialize()
+    kw = {}
+    if MT5_PATH: kw["path"] = MT5_PATH
+    if MT5_LOGIN and MT5_PASSWORD and MT5_SERVER:
+        kw.update(login=int(MT5_LOGIN), password=MT5_PASSWORD, server=MT5_SERVER)
+    if MT5_PORTABLE: kw["portable"] = True
+    ok = mt5.initialize(**kw)
     if not ok:
-        sys.exit(f"Could not start/attach to MT5: {mt5.last_error()}. Open the terminal and log in first.")
+        sys.exit(f"Could not start/attach to MT5: {mt5.last_error()}. Check the MT5 login/server, or open the terminal and log in first.")
     acc = mt5.account_info()
     kind = account_kind()
     log(f"MT5 connected: login={acc.login if acc else '?'} server={acc.server if acc else '?'} type={kind}")
