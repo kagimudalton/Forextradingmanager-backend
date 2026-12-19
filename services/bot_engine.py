@@ -26,6 +26,9 @@ from datetime import datetime, timedelta
 
 from db.database import get_db, log_action
 from services import shadow, alerts
+from services.user_ctx import as_user
+from services.bridge_hub import hubs
+_OFFLINE_USERS: set[int] = set()
 from services import bot_config, risk_manager, strategy
 from services.mt5_connector import connector
 import ws_manager
@@ -255,7 +258,8 @@ async def _backfill_profits():
             "SELECT * FROM trades WHERE status = 'CLOSED' AND profit IS NULL AND ticket IS NOT NULL "
             "AND closed_at >= datetime('now', '-3 days') ORDER BY id DESC LIMIT 20").fetchall()
     for t in rows:
-        res = await _history_result(t["ticket"])
+        with as_user(t["user_id"]):
+            res = await _history_result(t["ticket"])
         if res:
             with get_db() as conn:
                 conn.execute("UPDATE trades SET profit = ?, close_price = COALESCE(close_price, ?) WHERE id = ?",
@@ -364,34 +368,39 @@ async def _manage_one(t, pos, cfg: dict, weekend: bool, now: datetime):
 
 
 async def _manage_open_trades():
-    """Housekeeping every cycle. Skipped in mock mode and whenever live data
-    can't be trusted."""
-    if connector.mode == "mock" or not connector.data_available():
+    """Housekeeping every cycle, once per user against THEIR OWN MT5 account.
+    Skipped in mock mode and for any user whose live data can't be trusted."""
+    if connector.mode == "mock":
         return
-    try:
-        positions = await connector.get_positions_strict()
-    except Exception as e:  # noqa: BLE001
-        print(f"[bot_engine] housekeeping skipped: {e}")
-        return
-
     with get_db() as conn:
         open_trades = conn.execute("SELECT * FROM trades WHERE status = 'OPEN'").fetchall()
 
     weekend = in_weekend_window()
     now = datetime.utcnow()
-    cfgs: dict[int, dict] = {}
+    by_user: dict[int, list] = {}
     for t in open_trades:
-        pos = _match_position(t, positions)
-        if pos is None:
-            await _finalize_closed(t)
-            continue
-        if not is_bot_trade(t):
-            continue
-        cfg = cfgs.setdefault(t["user_id"], bot_config.load(t["user_id"]))
-        try:
-            await _manage_one(t, pos, cfg, weekend, now)
-        except Exception as e:  # noqa: BLE001 — one bad trade must not stop the rest
-            print(f"[bot_engine] manage {t['symbol']} failed: {e}")
+        by_user.setdefault(t["user_id"], []).append(t)
+    for uid, trades in by_user.items():
+        with as_user(uid):
+            if not connector.data_available():
+                continue                      # that user's bridge is offline: touch nothing
+            try:
+                positions = await connector.get_positions_strict()
+            except Exception as e:  # noqa: BLE001
+                print(f"[bot_engine] housekeeping skipped for user {uid}: {e}")
+                continue
+            cfg = bot_config.load(uid)
+            for t in trades:
+                pos = _match_position(t, positions)
+                if pos is None:
+                    await _finalize_closed(t)
+                    continue
+                if not is_bot_trade(t):
+                    continue
+                try:
+                    await _manage_one(t, pos, cfg, weekend, now)
+                except Exception as e:  # noqa: BLE001 — one bad trade must not stop the rest
+                    print(f"[bot_engine] manage {t['symbol']} failed: {e}")
     await _backfill_profits()
 
 
@@ -550,18 +559,21 @@ async def _run_cycle():
             emit(u, "info", "Weekend window — the bot opens no new trades until Sunday 22:00 UTC", key="weekend", min_gap=3600)
         return
 
-    if connector.mode == "bridge" and not connector.data_available():
-        CYCLE.update(state="offline", note="MT5 bridge is offline — paused, not scanning stale prices", best=None, signals=[], scanned=0)
+    if connector.mode == "bridge":
+        # Each user trades through their own MT5 bridge. Tell users whose bridge is down.
         for u in uids:
-            emit(u, "warn", "MT5 bridge is offline — the bot is paused until it reconnects (no scanning on old prices)", key="bridge_off", min_gap=900)
-            if not CYCLE.get("was_offline"):
-                alerts.send(u, "offline", "⚠️ MT5 bridge offline", "The bot is paused. Check that the bridge window is open and MT5 is logged in on your PC.")
-        CYCLE["was_offline"] = True
-        return
-    if CYCLE.get("was_offline"):
-        CYCLE["was_offline"] = False
-        for u in uids:
-            alerts.send(u, "offline", "✅ MT5 bridge back online", "The bot is scanning again.")
+            if not hubs.is_online(u):
+                emit(u, "warn", "Your MT5 bridge is offline — the bot is paused for you until it reconnects", key="bridge_off", min_gap=900)
+                if u not in _OFFLINE_USERS:
+                    _OFFLINE_USERS.add(u)
+                    alerts.send(u, "offline", "⚠️ MT5 bridge offline", "The bot is paused. Check that the bridge window is open and MT5 is logged in.")
+            elif u in _OFFLINE_USERS:
+                _OFFLINE_USERS.discard(u)
+                alerts.send(u, "offline", "✅ MT5 bridge back online", "The bot is trading again.")
+        uids = [u for u in uids if hubs.is_online(u)]
+        if not uids:
+            CYCLE.update(state="offline", note="MT5 bridge is offline — paused, not scanning stale prices", best=None, signals=[], scanned=0)
+            return
 
     cfgs = {u: bot_config.load(u) for u in uids}
     CYCLE.update(state="scanning", note="Scanning the watchlist")
@@ -614,6 +626,11 @@ async def _run_cycle():
 
 
 async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
+    with as_user(user_id):
+        return await _maybe_trade_inner(user_id, signal, cfg)
+
+
+async def _maybe_trade_inner(user_id: int, signal: dict, cfg: dict) -> bool:
     """Run one candidate through every gate; return True if a trade was opened."""
     sym, d = signal["symbol"], signal["direction"]
 
@@ -740,6 +757,11 @@ async def _maybe_trade_for_user(user_id: int, signal: dict, cfg: dict) -> bool:
 # Stop-bot support: close every trade THIS bot opened for a user
 # ---------------------------------------------------------------------------
 async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
+    with as_user(user_id):
+        return await _close_bot_trades_inner(user_id, reason)
+
+
+async def _close_bot_trades_inner(user_id: int, reason: str) -> dict:
     """Close all open trades that Auto Mode opened for this user. Manual
     trades are never touched. If MT5 can't be reached, nothing is closed and
     the result says so plainly (the trades stay protected by their SL/TP)."""
@@ -794,6 +816,11 @@ async def close_bot_trades(user_id: int, reason: str = "bot stopped") -> dict:
 # Live monitor snapshot (GET /bot/live)
 # ---------------------------------------------------------------------------
 async def live_snapshot(user_id: int) -> dict:
+    with as_user(user_id):
+        return await _live_snapshot_inner(user_id)
+
+
+async def _live_snapshot_inner(user_id: int) -> dict:
     now = time.time()
     cfg = bot_config.load(user_id)
     with get_db() as conn:

@@ -126,10 +126,8 @@ async def trade_close(payload: CloseRequest, user=Depends(_auth)):
 
 @router.post("/trade/close-all")
 async def trade_close_all(user=Depends(_auth)):
-    """Close every open position on the connected MT5 account. Admin only,
-    because with a single connected account this affects everyone."""
-    if user["role"] != "ADMIN":
-        raise HTTPException(403, "Only an admin can close all positions")
+    """Close every open position on the caller's OWN MT5 account (each user has
+    their own bridge, so this never touches anyone else's trades)."""
     positions = await connector.get_positions()
     closed, failed = 0, []
     for p in positions:

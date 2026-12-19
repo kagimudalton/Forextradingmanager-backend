@@ -21,7 +21,8 @@ import time
 from datetime import datetime, timedelta
 from typing import Optional
 
-from services.bridge_hub import hub as bridge_hub, BridgeOffline, BridgeError
+from services.bridge_hub import hubs, BridgeOffline, BridgeError
+from services import user_ctx
 
 try:
     import MetaTrader5 as mt5_native  # type: ignore
@@ -48,7 +49,7 @@ class MT5Connector:
     def connected(self) -> bool:
         # In bridge mode "connected" means the bridge is actually polling us.
         if getattr(self, "mode", "mock") == "bridge":
-            return bridge_hub.is_online()
+            return hubs.is_online(user_ctx.get())
         return self._connected
 
     @connected.setter
@@ -71,7 +72,7 @@ class MT5Connector:
 
         if self.metaapi_token and self.metaapi_account_id and METAAPI_SDK_AVAILABLE:
             self.mode = "metaapi"
-        elif os.getenv("BRIDGE_SECRET"):
+        elif os.getenv("BRIDGE_SECRET") or os.getenv("BRIDGE_ENABLED"):
             self.mode = "bridge"
         elif self.mt5_login and NATIVE_MT5_AVAILABLE:
             self.mode = "native"
@@ -126,9 +127,31 @@ class MT5Connector:
     _STALE_MAX = 90.0   # seconds a cached answer may be reused when the bridge is offline
     _TTL = {"account": 2.0, "positions": 2.0, "history": 30.0, "rates": 15.0}
 
+    @staticmethod
+    def _uid():
+        return user_ctx.get()
+
+    async def _acct_call(self, op, args=None, timeout=None):
+        """An ACCOUNT operation: always goes to the current user's own bridge.
+        With no user known it fails (never falls back to somebody else's account)."""
+        uid = user_ctx.get()
+        if uid is None:
+            raise BridgeOffline("No user selected for this MT5 action")
+        kw = {} if timeout is None else {"timeout": timeout}
+        return await hubs.get(uid).call(op, args, **kw)
+
+    async def _mkt_call(self, op, args=None, timeout=None):
+        """MARKET DATA (candles): the user's own bridge if online, else any online bridge."""
+        h = hubs.pick(user_ctx.get())
+        if h is None:
+            raise BridgeOffline("MT5 bridge is offline")
+        kw = {} if timeout is None else {"timeout": timeout}
+        return await h.call(op, args, **kw)
+
     def _bridge_label(self):
-        info = bridge_hub.info or {}
-        if bridge_hub.is_online():
+        uid = user_ctx.get()
+        info = hubs.info(uid)
+        if hubs.is_online(uid):
             kind = info.get("account_type") or "MT5"
             self.server = f"{info.get('server') or 'MT5'} ({kind})"
         else:
@@ -144,7 +167,7 @@ class MT5Connector:
         if hit and now - hit[0] < self._TTL[kind]:
             return hit[1]
         try:
-            data = await bridge_hub.call(op, args)
+            data = await self._acct_call(op, args)
         except (BridgeOffline, BridgeError) as e:
             self._bridge_label()
             if hit and now - hit[0] < self._STALE_MAX:   # briefly stale is OK; old data is not
@@ -162,7 +185,7 @@ class MT5Connector:
         if hit and now - hit[0] < self._TTL["rates"] and len(hit[1]) >= count:
             return hit[1][-count:]
         try:
-            data = await bridge_hub.call("rates", {"symbol": symbol, "timeframe": timeframe, "count": count})
+            data = await self._mkt_call("rates", {"symbol": symbol, "timeframe": timeframe, "count": count})
         except (BridgeOffline, BridgeError) as e:
             self._bridge_label()
             if hit and now - hit[0] < self._STALE_MAX:
@@ -175,7 +198,13 @@ class MT5Connector:
     def data_available(self) -> bool:
         """False when live data can't be trusted right now (bridge offline)."""
         if self.mode == "bridge":
-            return bridge_hub.is_online()
+            return hubs.is_online(user_ctx.get())
+        return True
+
+    def market_available(self) -> bool:
+        """Is ANY bridge online (enough to read candles for scanning)?"""
+        if self.mode == "bridge":
+            return hubs.any_online()
         return True
 
     async def get_positions_strict(self) -> list[dict]:
@@ -183,8 +212,8 @@ class MT5Connector:
         list when the bridge can't answer. Used where 'no positions' would
         otherwise be misread as 'everything closed'."""
         if self.mode == "bridge":
-            data = await bridge_hub.call("positions", {})
-            self._cache[("positions",)] = (time.time(), data)
+            data = await self._acct_call("positions", {})
+            self._cache[("positions", self._uid())] = (time.time(), data)
             return data
         return await self.get_positions()
 
@@ -193,12 +222,12 @@ class MT5Connector:
         Returns None when unavailable, so callers fall back."""
         if self.mode != "bridge":
             return None
-        key = ("specs", symbol)
+        key = ("specs", symbol, self._uid())
         hit = self._cache.get(key)
         if hit and time.time() - hit[0] < 3600:
             return hit[1]
         try:
-            data = await bridge_hub.call("symbol_specs", {"symbol": symbol})
+            data = await self._acct_call("symbol_specs", {"symbol": symbol})
         except (BridgeOffline, BridgeError):
             return None
         self._cache[key] = (time.time(), data)
@@ -212,7 +241,7 @@ class MT5Connector:
     async def get_account(self) -> dict:
         if self.mode == "bridge":
             data = await self._bridge_cached(
-                ("account",), "account", "account", {},
+                ("account", self._uid()), "account", "account", {},
                 {"balance": 0, "equity": 0, "margin": 0, "free_margin": 0, "margin_level": 0,
                  "currency": "USD", "leverage": 0, "server": "Bridge offline", "mock": False,
                  "bridge_offline": True},
@@ -243,7 +272,7 @@ class MT5Connector:
 
     async def get_positions(self) -> list[dict]:
         if self.mode == "bridge":
-            return await self._bridge_cached(("positions",), "positions", "positions", {}, [])
+            return await self._bridge_cached(("positions", self._uid()), "positions", "positions", {}, [])
         if self.mode == "metaapi":
             positions = await self._metaapi_connection.get_positions()
             return [{
@@ -270,7 +299,7 @@ class MT5Connector:
 
     async def get_history(self, days: int = 30) -> list[dict]:
         if self.mode == "bridge":
-            return await self._bridge_cached(("history", days), "history", "history", {"days": days}, [])
+            return await self._bridge_cached(("history", days, self._uid()), "history", "history", {"days": days}, [])
         if self.mode == "metaapi":
             start_time = datetime.utcnow() - timedelta(days=days)
             deals = await self._metaapi_connection.get_deals_by_time_range(start_time, datetime.utcnow())
@@ -328,7 +357,7 @@ class MT5Connector:
         (so it never replaces what the bot is using) and allows a slow answer."""
         if self.mode == "bridge":
             try:
-                return await bridge_hub.call("rates", {"symbol": symbol, "timeframe": timeframe, "count": int(count)}, timeout=60)
+                return await self._mkt_call("rates", {"symbol": symbol, "timeframe": timeframe, "count": int(count)}, timeout=60)
             except (BridgeOffline, BridgeError) as e:
                 print(f"[mt5_connector] bridge history failed: {e}")
                 return []
@@ -365,10 +394,10 @@ class MT5Connector:
             # Orders are sent exactly once and never retried. If the answer is
             # lost we say so plainly instead of guessing.
             try:
-                res = await bridge_hub.call("open", {
+                res = await self._acct_call("open", {
                     "symbol": symbol, "direction": direction, "volume": volume, "sl": sl, "tp": tp})
-                self._cache.pop(("positions",), None)
-                self._cache.pop(("account",), None)
+                self._cache.pop(("positions", self._uid()), None)
+                self._cache.pop(("account", self._uid()), None)
                 return res
             except BridgeOffline:
                 return {"success": False, "error": "MT5 bridge is offline — order NOT sent"}
@@ -421,9 +450,9 @@ class MT5Connector:
     async def close_trade(self, ticket) -> dict:
         if self.mode == "bridge":
             try:
-                res = await bridge_hub.call("close", {"ticket": int(ticket)})
-                self._cache.pop(("positions",), None)
-                self._cache.pop(("account",), None)
+                res = await self._acct_call("close", {"ticket": int(ticket)})
+                self._cache.pop(("positions", self._uid()), None)
+                self._cache.pop(("account", self._uid()), None)
                 return res
             except BridgeOffline:
                 return {"success": False, "error": "MT5 bridge is offline — close NOT sent"}
@@ -458,8 +487,8 @@ class MT5Connector:
         """Move SL and/or TP of an open position. Never retried automatically."""
         if self.mode == "bridge":
             try:
-                res = await bridge_hub.call("modify", {"ticket": int(ticket), "sl": sl, "tp": tp})
-                self._cache.pop(("positions",), None)
+                res = await self._acct_call("modify", {"ticket": int(ticket), "sl": sl, "tp": tp})
+                self._cache.pop(("positions", self._uid()), None)
                 return res
             except BridgeOffline:
                 return {"success": False, "error": "MT5 bridge is offline — change NOT sent"}

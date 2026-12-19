@@ -114,4 +114,47 @@ class BridgeHub:
         self._pending = [c for c in self._pending if c["expires_at"] > now]
 
 
-hub = BridgeHub()
+class HubRegistry:
+    """One BridgeHub per user: each customer's MT5 bridge talks only to their own hub."""
+
+    def __init__(self):
+        self._hubs: dict[int, BridgeHub] = {}
+
+    def get(self, user_id: int) -> BridgeHub:
+        h = self._hubs.get(user_id)
+        if h is None:
+            h = self._hubs[user_id] = BridgeHub()
+        return h
+
+    def is_online(self, user_id: int | None) -> bool:
+        if user_id is None:
+            return self.any_online()
+        h = self._hubs.get(user_id)
+        return bool(h and h.is_online())
+
+    def any_online(self) -> bool:
+        return any(h.is_online() for h in self._hubs.values())
+
+    def online_users(self) -> list[int]:
+        return [u for u, h in self._hubs.items() if h.is_online()]
+
+    def pick(self, prefer: int | None = None) -> BridgeHub | None:
+        """A hub for MARKET DATA: the user's own if online, otherwise any online one."""
+        if prefer is not None and self.is_online(prefer):
+            return self._hubs[prefer]
+        for h in self._hubs.values():
+            if h.is_online():
+                return h
+        return None
+
+    def info(self, user_id: int | None) -> dict:
+        h = self._hubs.get(user_id) if user_id is not None else None
+        return dict(h.info) if h else {}
+
+    def last_seen(self, user_id: int) -> float:
+        h = self._hubs.get(user_id)
+        return h.last_seen if h else 0.0
+
+
+hubs = HubRegistry()
+

@@ -3,6 +3,7 @@ import os
 
 from routers import alerts as alerts_router
 from services.security import user_id_from_token
+from services import user_ctx
 from fastapi import Cookie, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -18,6 +19,43 @@ from routers import (
 )
 from services import bot_engine
 
+class UserContextMiddleware:
+    """Tell the rest of the code which user each request belongs to, so account
+    actions always use THAT user's own MT5 bridge."""
+
+    _cache: dict = {}
+
+    def __init__(self, app):
+        self.app = app
+
+    def _resolve(self, token):
+        import time
+        hit = self._cache.get(token)
+        if hit and time.time() - hit[0] < 30:
+            return hit[1]
+        uid = user_id_from_token(token)
+        if len(self._cache) > 500:
+            self._cache.clear()
+        self._cache[token] = (time.time(), uid)
+        return uid
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        token = None
+        for k, v in scope.get("headers") or []:
+            if k == b"cookie":
+                for part in v.decode("latin-1").split(";"):
+                    name, _, val = part.strip().partition("=")
+                    if name == "session_token":
+                        token = val
+        tok = user_ctx.set_for_request(self._resolve(token) if token else None)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            user_ctx.reset(tok)
+
+
 app = FastAPI(title="QUANTIS Trading Platform API")
 
 app.add_middleware(
@@ -32,6 +70,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(UserContextMiddleware)
 
 app.include_router(auth.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")

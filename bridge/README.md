@@ -63,3 +63,18 @@ Keep the PC on, awake (Power settings: never sleep) and online, with MT5 open.
 The bot's break-even, trailing stop and the "SL/TP" button use a new `modify` command, and its profit tracking uses
 the position id and close reason from MT5 history. Re-run the update command so you have bridge 1.2; an older
 bridge still trades but the bot will tell you "update the bridge" instead of moving stops.
+
+
+## Each customer has their own connection
+
+Every user links their OWN MT5 account from **Connect MT5** in the app:
+
+1. The user presses **Get pairing code** (or you press it for them in Admin > Customer connections).
+2. On their Windows PC or VPS they run **Install QUANTIS Bridge.bat** and type the code.
+3. The code is traded for a private key that belongs only to that user. The server keeps only a hash of it.
+
+The bot, charts, trades and alerts of a user only ever use that user's own bridge. If a user has no bridge online,
+nothing is read or traded for them. **Disconnect** (in the app) revokes the key at once.
+
+The old shared `BRIDGE_SECRET` still works and belongs to the owner (first admin, or the user id in `BRIDGE_OWNER_USER`).
+Set `BRIDGE_ENABLED=1` on Render if you later remove `BRIDGE_SECRET` but still want customers to connect.

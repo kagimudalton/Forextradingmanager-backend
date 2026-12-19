@@ -341,6 +341,13 @@ CREATE TABLE IF NOT EXISTS bot_config (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Each user's own MT5 bridge key (only a hash is stored).
+CREATE TABLE IF NOT EXISTS bridge_keys (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_ts REAL NOT NULL
+);
+
 -- Alerts: where each user wants to be told about bot events (Telegram and/or email).
 CREATE TABLE IF NOT EXISTS alert_prefs (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

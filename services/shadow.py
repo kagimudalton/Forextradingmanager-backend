@@ -93,7 +93,7 @@ async def resolve(connector, force: bool = False) -> int:
     if not force and time.time() - _LAST_RESOLVE["at"] < 600:
         return 0
     _LAST_RESOLVE["at"] = time.time()
-    if connector.mode == "bridge" and not connector.data_available():
+    if connector.mode == "bridge" and not connector.market_available():
         return 0
     with get_db() as conn:
         rows = [dict(r) for r in conn.execute(
